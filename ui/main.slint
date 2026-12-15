@@ -1,0 +1,196 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+component Caption inherits Text {
+    color: Theme.muted;
+    font-size: Theme.caption-size;
+    font-weight: 600;
+}
+
+component HistoryRow inherits Rectangle {
+    in property <string> summary;
+    in property <bool> selected;
+    callback clicked;
+
+    border-radius: Theme.row-corner;
+    border-width: 1px;
+    border-color: selected ? Theme.border : transparent;
+    background: selected ? Theme.selected : pointer.has-hover ? Theme.surface : transparent;
+
+    kind := Rectangle {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: 25px;
+        height: 25px;
+        border-radius: Theme.icon-corner;
+        background: Theme.icon;
+        Text {
+            text: "Aa";
+            color: Theme.accent;
+            font-family: Theme.mono;
+            font-size: Theme.caption-size;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    Text {
+        x: kind.x + kind.width + 9px;
+        width: parent.width - self.x - 8px;
+        text: summary;
+        color: Theme.text;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    pointer := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ClipboardWindow inherits Window {
+    in property <[string]> entries;
+    in property <int> selected-index: -1;
+    in property <string> preview-text;
+    in property <string> error-message;
+    callback activate(int);
+    callback navigate(int);
+    callback copy-selection();
+    callback receive-events();
+
+    public function reveal-selection() {
+        history.ensure-row-visible(root.selected-index, ScrollBehavior.instant);
+    }
+
+    public function on-prepend() {
+        if (history.content-y < 0px) {
+            history.content-y -= Theme.item-height;
+        }
+    }
+
+    changed preview-text => { preview.content-y = 0px; }
+
+    title: "Менеджер буфера обмена";
+    no-frame: true;
+    preferred-width: 720px;
+    preferred-height: 440px;
+    min-width: 350px;
+    min-height: 310px;
+    background: transparent;
+    default-font-size: Theme.label-size;
+    forward-focus: keyboard;
+
+    Rectangle {
+        background: Theme.background;
+        border-color: Theme.border;
+        border-width: 1px;
+        border-radius: Theme.corner;
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            padding: Theme.panel-padding;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: Theme.panel-gap;
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    width: (parent.width - Theme.panel-gap) * 0.48;
+                    spacing: 8px;
+
+                    Caption { text: "История"; }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        if root.entries.length == 0: Text {
+                            text: "История пуста";
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        history := ListView {
+                            for summary[index] in root.entries: Rectangle {
+                                height: Theme.item-height;
+                                HistoryRow {
+                                    height: parent.height - Theme.row-gap;
+                                    y: 0px;
+                                    summary: summary;
+                                    selected: index == root.selected-index;
+                                    clicked => {
+                                        keyboard.focus();
+                                        root.activate(index);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: Theme.row-corner;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        Caption { text: "Предпросмотр"; }
+
+                        preview := ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.visible-width;
+                            content-height: max(self.visible-height, body.preferred-height);
+                            horizontal-scrollbar-policy: always-off;
+                            body := Text {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: self.preferred-height;
+                                text: root.preview-text;
+                                color: Theme.text;
+                                font-family: Theme.mono;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.error-message != "": Text {
+                text: root.error-message;
+                color: Theme.accent;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    keyboard := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) {
+                root.navigate(-1);
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.navigate(1);
+                return accept;
+            }
+            if (event.text == Key.Return
+                || (event.modifiers.control
+                    && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С"))) {
+                root.copy-selection();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}

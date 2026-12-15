@@ -4,3 +4,18 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+calloop = "0.14"
+calloop-wayland-source = "0.4"
+rustix = { version = "1", features = ["fs", "pipe"] }
+slint = { version = "1.19", default-features = false, features = [
+    "backend-winit-wayland",
+    "compat-1-2",
+    "renderer-software",
+    "software-renderer-systemfonts",
+    "std",
+] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
+[build-dependencies]
+slint-build = "1.19"
