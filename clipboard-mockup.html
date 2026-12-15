@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Буфер обмена с последней выбранной записью</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:var(--foreground,#202127);font:14px/1.45 var(--font-sans,system-ui,sans-serif)}
+button,input{font:inherit}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible{outline:2px solid currentColor;outline-offset:3px}
+.window{--bg:#111a19;--surface:#182422;--ink:#eef9f4;--dim:#a1b7af;--line:#2c403b;--active:#203b34;--hi:#80e7c2;--icon:#254238;min-width:0;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:var(--radius,14px);padding:16px;box-shadow:0 8px 26px #0002}
+.window[data-mode=split]{--bg:#181c2c;--surface:#22283c;--ink:#f2f1ff;--dim:#b3b9d1;--line:#343c56;--active:#303953;--hi:#b9c9ff;--icon:#343e5c}
+.toolbar{display:flex;gap:8px;margin-bottom:12px}
+.search{display:flex;align-items:center;gap:10px;flex:1;min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:0 11px;color:var(--dim)}
+.search:focus-within{border-color:var(--hi)}
+.search-icon{width:12px;height:12px;border:1.5px solid currentColor;border-radius:50%;position:relative;flex:none;margin-right:2px}
+.search-icon:after{content:"";width:6px;height:1.5px;background:currentColor;position:absolute;top:8px;left:8px;transform:rotate(45deg);transform-origin:left}
+input{width:100%;min-width:0;border:0;background:transparent;color:var(--ink);padding:10px 0}
+input::placeholder{color:var(--dim)}
+input:focus-visible{outline:none}
+.filter,.pin{border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--dim)}
+.filter{white-space:nowrap;padding:0 10px}
+.filter:hover,.pin:hover,.filter[aria-pressed=true],.pin[aria-pressed=true]{color:var(--hi);border-color:var(--hi)}
+.list{display:grid;gap:4px;align-content:start;margin:0;padding:0;list-style:none;min-width:0}
+.entry{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;border:1px solid transparent;border-radius:8px;min-width:0}
+.entry:hover{background:var(--surface)}
+.entry.selected{background:var(--active);border-color:var(--line)}
+.open{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:9px;width:100%;padding:8px 7px 8px 3px;border:0;background:transparent;text-align:left;color:var(--ink);min-width:0}
+.kind{width:25px;height:25px;border-radius:6px;display:grid;place-items:center;font:600 11px var(--font-mono,monospace);background:var(--icon);color:var(--hi)}
+.value{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.code{font-family:var(--font-mono,monospace);font-size:12px}
+time,.meta{color:var(--dim);font-size:11px}
+.pin{height:25px;width:25px;margin-right:6px;background:transparent;border-color:transparent;font-size:15px;line-height:1}
+.pin[aria-pressed=true]{border-color:transparent}
+.divider{font-size:11px;color:var(--dim);padding:2px 7px 5px}
+.inspector{display:none;min-width:0;background:var(--surface);border:1px solid var(--line);padding:14px;border-radius:9px}
+.window[data-preview=true] .inspector{display:block;margin-top:8px}
+.window[data-mode=split] .inspector{margin-top:0}
+.inspector pre{font:13px/1.55 var(--font-mono,monospace);margin:12px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.empty{padding:28px 8px;text-align:center;color:var(--dim)}
+[hidden]{display:none!important}
+.window{
+  position:relative;display:grid;grid-template-rows:auto minmax(0,1fr);
+  width:100%;height:440px;max-width:100%;padding:16px 21px 19px 16px;
+  container-type:inline-size
+}
+.content{display:grid;grid-template-columns:minmax(0,var(--list-width,48fr)) 16px minmax(0,var(--preview-width,52fr));min-height:0}
+.list,.inspector{overflow:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.inspector{display:block}
+.handle{position:relative;touch-action:none;user-select:none;color:var(--dim)}
+.handle::after{content:"";position:absolute;background:currentColor;border-radius:4px;opacity:.65}
+.handle:hover,.handle:focus-visible,.handle.dragging{color:var(--hi);background:#b9c9ff16}
+.handle:focus-visible{outline-offset:0}
+.split-handle{cursor:col-resize;border-radius:6px;min-height:24px}
+.split-handle::after{width:3px;height:30px;left:calc(50% - 1.5px);top:calc(50% - 15px)}
+.right-handle,.bottom-handle,.corner-handle{position:absolute;z-index:2;border-radius:5px}
+.right-handle{top:12px;bottom:22px;right:2px;width:13px;cursor:ew-resize}
+.right-handle::after{width:3px;height:28px;right:4px;top:calc(50% - 14px)}
+.bottom-handle{left:12px;right:22px;bottom:2px;height:12px;cursor:ns-resize}
+.bottom-handle::after{height:3px;width:28px;bottom:4px;left:calc(50% - 14px)}
+.corner-handle{right:1px;bottom:1px;width:22px;height:22px;cursor:nwse-resize;border-radius:4px 4px 8px 4px}
+.corner-handle::after{
+  right:5px;bottom:5px;width:11px;height:11px;border-radius:0;clip-path:polygon(100% 0,100% 100%,0 100%);
+  background:repeating-linear-gradient(135deg,transparent 0 2px,currentColor 2px 3px,transparent 3px 4.5px)
+}
+@container(max-width:480px){
+  .content{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) minmax(74px,.8fr);gap:8px}
+  .split-handle{display:none}
+}
+@container(max-width:315px){
+  .open{grid-template-columns:auto minmax(0,1fr)}
+  .open time{display:none}
+}
+
+.reorder{width:24px;height:29px;margin-left:3px;padding:0;border:0;border-radius:5px;background:none;color:var(--dim);font:20px/1 system-ui,sans-serif;cursor:grab;touch-action:none;user-select:none}
+.reorder:hover,.reorder:focus-visible{background:var(--icon);color:var(--hi)}
+.reorder:focus-visible{outline-offset:0}
+.is-sorting,.is-sorting *{cursor:grabbing!important;user-select:none}
+.entry.drag-source{opacity:.55}
+.entry.drop-before::before,.entry.drop-after::after{content:"";position:absolute;z-index:1;left:4px;right:4px;height:2px;background:var(--hi);border-radius:1px;pointer-events:none}
+.entry.drop-before::before{top:-3px}
+.entry.drop-after::after{bottom:-3px}
+.sort-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+
+.history{display:grid;grid-template-rows:auto minmax(0,1fr);gap:10px;min-width:0;min-height:0}
+.recent{padding:8px 9px;border:1px solid var(--line);border-left:3px solid var(--hi);border-radius:8px;background:var(--surface);min-width:0}
+.recent h2{color:var(--hi);font-size:11px;font-weight:600;margin:0 0 5px}
+.recent-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:8px;min-width:0}
+.recent .kind{width:24px;height:24px}
+@container(max-width:480px){
+  .content{grid-template-rows:minmax(0,1.3fr) minmax(70px,.7fr)}
+}
+
+.inspector.is-image{display:grid;grid-template-rows:auto minmax(0,1fr);gap:10px}
+.image-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.zoom{display:flex;gap:2px;margin:0;padding:2px;border:1px solid var(--line);border-radius:6px;background:var(--bg)}
+.zoom button{border:0;border-radius:4px;background:none;color:var(--dim);font-size:11px;padding:3px 7px}
+.zoom button[aria-pressed=true]{background:var(--active);color:var(--ink)}
+.image-stage{min-width:0;min-height:0;border:1px solid var(--line);border-radius:6px;background:#111522;overflow:hidden}
+.image-stage canvas{display:block;width:100%;height:100%;object-fit:contain}
+.image-stage.actual{overflow:auto}
+.image-stage.actual canvas{width:auto;height:auto;max-width:none;max-height:none}
+.kind.thumbnail{width:30px;height:24px;object-fit:cover}
+</style>
+</head>
+<body>
+<section class="window" id="mock" aria-label="История буфера обмена" data-mode="split">
+  <div class="toolbar">
+    <label class="search"><span class="search-icon" aria-hidden="true"></span><input type="search" aria-label="Поиск по истории" placeholder="Поиск по истории" autocomplete="off"></label>
+    <button class="filter" type="button" aria-pressed="false">☆ Закреплённые</button>
+  </div>
+  <div class="content">
+    <div class="history">
+      <section class="recent" aria-labelledby="recent-title">
+        <h2 id="recent-title">Последний выбранный</h2>
+        <div class="recent-row">
+          <span class="kind recent-kind" aria-hidden="true"></span>
+          <span class="value recent-value"></span>
+          <time class="recent-time"></time>
+        </div>
+      </section>
+      <ul class="list" aria-label="История буфера обмена"></ul>
+    </div>
+    <div class="handle split-handle" id="divider" role="separator" aria-label="Ширина списка" aria-orientation="vertical" aria-valuemin="28" aria-valuemax="72" aria-valuenow="48" tabindex="0"></div>
+    <aside class="inspector" aria-label="Содержимое записи">
+      <div class="image-bar">
+        <div class="meta"></div>
+        <div class="zoom" hidden>
+          <button type="button" data-scale="fit" aria-pressed="true">Вписать</button>
+          <button type="button" data-scale="actual" aria-pressed="false">100%</button>
+        </div>
+      </div>
+      <pre></pre>
+      <div class="image-stage" hidden><canvas role="img"></canvas></div>
+    </aside>
+  </div>
+  <span class="sort-status" role="status"></span>
+  <div class="handle right-handle" id="width-handle" role="separator" aria-label="Ширина окна" aria-orientation="vertical" tabindex="0"></div>
+  <div class="handle bottom-handle" id="height-handle" role="separator" aria-label="Высота окна" aria-orientation="horizontal" tabindex="0"></div>
+  <span class="handle corner-handle" aria-hidden="true"></span>
+</section>
+<script>
+const demoImage = makeDemoImage();
+const data = [
+  {id: 7, text: 'Проверка длинной строки: после обновления рабочего окружения я открыл редактор, терминал и браузер, скопировал в буфер обмена заметку о том, как ведёт себя список при уменьшении окна, и добавил сюда ещё несколько предложений, чтобы многоточие в истории появлялось даже при широкой левой колонке. В правой панели весь текст должен оставаться доступным для чтения, включая эту часть, где в исходной записи по-прежнему нет ни одного ручного переноса строки. Хвост записи — конец тестовой строки.', time: '23:01'},
+  {id: 8, text: 'Полярная ночь.png', image: demoImage, time: '23:00', pinned: true},
+  {id: 1, text: 'clipboard manager', time: '22:57', pinned: true},
+  {id: 2, text: 'менеджера буфера обмена', time: '22:56'},
+  {id: 3, text: 'clipse-gui', time: '22:55'},
+  {id: 4, text: '#[derive(Default)]\nstruct Defaults {\n    duration: Option<i32>,\n}', time: '22:54', code: true},
+  {id: 5, text: 'Error', time: '22:53'},
+  {id: 6, text: 'impl TryFrom<&str> for Defaults {\n    type Error = Error;\n\n    fn try_from(value: &str) -> Result<Self, Error> {\n        todo!()\n    }\n}', time: '22:52', code: true}
+];
+const panel = document.querySelector('.window');
+const search = document.querySelector('input');
+const filter = document.querySelector('.filter');
+const list = document.querySelector('.list');
+const recentKind = document.querySelector('.recent-kind');
+const recentValue = document.querySelector('.recent-value');
+const recentTime = document.querySelector('.recent-time');
+const meta = document.querySelector('.meta');
+const preview = document.querySelector('pre');
+const sortStatus = document.querySelector('.sort-status');
+const inspector = document.querySelector('.inspector');
+const stage = document.querySelector('.image-stage');
+const canvas = document.querySelector('canvas');
+const zoom = document.querySelector('.zoom');
+const zoomButtons = Array.from(zoom.querySelectorAll('button'));
+let selected = 7;
+let pinnedOnly = false;
+let visible = [];
+let sorting;
+
+function makeDemoImage() {
+  const image = document.createElement('canvas');
+  image.width = 1920;
+  image.height = 1080;
+  const ctx = image.getContext('2d');
+
+  const sky = ctx.createLinearGradient(0, 0, 0, 1080);
+  sky.addColorStop(0, '#071325');
+  sky.addColorStop(.58, '#203e60');
+  sky.addColorStop(1, '#e78d72');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, image.width, image.height);
+
+  const halo = ctx.createRadialGradient(1310, 425, 30, 1310, 425, 550);
+  halo.addColorStop(0, '#ffc58f80');
+  halo.addColorStop(1, '#e7826300');
+  ctx.fillStyle = halo;
+  ctx.fillRect(0, 0, image.width, image.height);
+  ctx.fillStyle = '#ffe0ae';
+  ctx.beginPath();
+  ctx.arc(1310, 425, 97, 0, Math.PI * 2);
+  ctx.fill();
+
+  for (let index = 0; index < 85; index++) {
+    const x = (index * 157 + 47) % image.width;
+    const y = (index * 83 + 17) % 400;
+    const size = index % 7 === 0 ? 2 : 1;
+    ctx.fillStyle = index % 3 === 0 ? '#e5f4ffae' : '#c1dfff68';
+    ctx.fillRect(x, y, size, size);
+  }
+
+  function ridge(points, top, bottom) {
+    ctx.beginPath();
+    ctx.moveTo(0, 1080);
+    for (const [x, y] of points) ctx.lineTo(x, y);
+    ctx.lineTo(1920, 1080);
+    ctx.closePath();
+    const slope = ctx.createLinearGradient(0, 370, 0, 1080);
+    slope.addColorStop(0, top);
+    slope.addColorStop(1, bottom);
+    ctx.fillStyle = slope;
+    ctx.fill();
+  }
+  ridge([[0, 660], [220, 520], [350, 610], [565, 420], [680, 492], [930, 635], [1150, 560], [1420, 680], [1670, 490], [1920, 625]], '#54708c', '#213853');
+  ridge([[0, 842], [260, 667], [430, 732], [685, 547], [850, 649], [1120, 821], [1360, 700], [1590, 772], [1805, 616], [1920, 690]], '#293f5a', '#121e37');
+  ridge([[0, 928], [265, 833], [515, 893], [835, 775], [1090, 888], [1315, 831], [1490, 905], [1750, 759], [1920, 817]], '#18334a', '#090f23');
+
+  const river = ctx.createLinearGradient(0, 827, 0, 1080);
+  river.addColorStop(0, '#ec9a82');
+  river.addColorStop(1, '#1e4d72');
+  ctx.beginPath();
+  ctx.moveTo(1240, 870);
+  ctx.bezierCurveTo(1320, 911, 1100, 939, 1115, 962);
+  ctx.bezierCurveTo(1130, 993, 1395, 1000, 1590, 1080);
+  ctx.lineTo(1190, 1080);
+  ctx.bezierCurveTo(1130, 1030, 984, 1000, 999, 963);
+  ctx.bezierCurveTo(1015, 921, 1300, 905, 1240, 870);
+  ctx.fillStyle = river;
+  ctx.fill();
+  return image;
+}
+
+function element(tag, className, value) {
+  const node = document.createElement(tag);
+  node.className = className;
+  if (value !== undefined) node.textContent = value;
+  return node;
+}
+
+function render(focusSelector) {
+  const scrollTop = list.scrollTop;
+  const query = search.value.trim().toLocaleLowerCase();
+  visible = data.filter(item => (!pinnedOnly || item.pinned) && item.text.toLocaleLowerCase().includes(query));
+  list.replaceChildren();
+  if (visible.length) list.append(element('li', 'divider', 'Сегодня'));
+  else list.append(element('li', 'empty', 'Ничего не найдено'));
+
+  for (const item of visible) {
+    const row = element('li', item.id === selected ? 'entry selected' : 'entry');
+    row.dataset.id = item.id;
+    const grip = element('button', 'reorder', '⠿');
+    grip.type = 'button';
+    grip.dataset.reorder = item.id;
+    grip.setAttribute('aria-label', 'Переместить запись «' + item.text.split('\n')[0] + '»');
+    bindReorder(grip, row, item);
+
+    const open = element('button', 'open');
+    open.type = 'button';
+    open.dataset.entry = item.id;
+    const kind = item.image ? element('canvas', 'kind thumbnail') : element('span', 'kind', item.code ? '{}' : 'T');
+    if (item.image) {
+      kind.width = 96;
+      kind.height = 54;
+      kind.getContext('2d').drawImage(item.image, 0, 0, 96, 54);
+    }
+    kind.setAttribute('aria-hidden', 'true');
+    const time = element('time', '', item.time);
+    time.dateTime = item.time;
+    open.append(kind, element('span', item.code ? 'value code' : 'value', item.text), time);
+    open.addEventListener('click', () => {
+      selected = item.id;
+      updateSelection();
+    });
+
+    const pin = element('button', 'pin', item.pinned ? '★' : '☆');
+    pin.type = 'button';
+    pin.dataset.pin = item.id;
+    pin.setAttribute('aria-label', 'Закрепить запись «' + item.text.split('\n')[0] + '»');
+    pin.setAttribute('aria-pressed', Boolean(item.pinned));
+    pin.addEventListener('click', () => {
+      item.pinned = !item.pinned;
+      render('[data-pin="' + item.id + '"]');
+    });
+    row.append(grip, open, pin);
+    list.append(row);
+  }
+
+  updateSelection();
+  list.scrollTop = scrollTop;
+  if (focusSelector) (list.querySelector(focusSelector) || filter).focus({preventScroll: true});
+}
+
+function updateSelection() {
+  for (const row of list.querySelectorAll('.entry')) {
+    const active = Number(row.dataset.id) === selected;
+    const button = row.querySelector('.open');
+    row.classList.toggle('selected', active);
+    if (active) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  }
+  const item = data.find(entry => entry.id === selected);
+  const recentText = item.text.split('\n')[0];
+  recentKind.textContent = item.image ? '▧' : item.code ? '{}' : 'T';
+  recentValue.textContent = recentText;
+  recentValue.title = recentText;
+  recentValue.classList.toggle('code', Boolean(item.code));
+  recentTime.textContent = item.time;
+  recentTime.dateTime = item.time;
+  const image = item.image;
+  inspector.classList.toggle('is-image', Boolean(image));
+  preview.hidden = Boolean(image);
+  stage.hidden = !image;
+  zoom.hidden = !image;
+  if (image) {
+    meta.textContent = image.width + ' × ' + image.height + ' · ' + item.time;
+    if (canvas.dataset.entry !== String(item.id)) {
+      canvas.dataset.entry = item.id;
+      canvas.width = image.width;
+      canvas.height = image.height;
+      canvas.setAttribute('aria-label', item.text);
+      canvas.getContext('2d').drawImage(image, 0, 0);
+      setScale('fit');
+    }
+    return;
+  }
+  meta.textContent = (item.code ? 'Код Rust' : 'Текст') + ' · ' + item.time;
+  if (preview.textContent !== item.text) inspector.scrollTop = 0;
+  preview.textContent = item.text;
+}
+
+function setScale(scale) {
+  stage.classList.toggle('actual', scale === 'actual');
+  stage.scrollTop = 0;
+  stage.scrollLeft = 0;
+  for (const button of zoomButtons) {
+    button.setAttribute('aria-pressed', button.dataset.scale === scale);
+  }
+}
+
+for (const button of zoomButtons) {
+  button.addEventListener('click', () => setScale(button.dataset.scale));
+}
+
+function moveItem(item, target, after) {
+  if (item === target) return;
+  data.splice(data.indexOf(item), 1);
+  data.splice(data.indexOf(target) + Number(after), 0, item);
+  render('[data-reorder="' + item.id + '"]');
+  const index = visible.indexOf(item);
+  sortStatus.textContent = 'Запись перемещена на позицию ' + (index + 1);
+  list.querySelector('[data-reorder="' + item.id + '"]')?.scrollIntoView({block: 'nearest'});
+}
+
+function clearDropMark(state) {
+  state.target?.classList.remove('drop-before', 'drop-after');
+}
+
+function markDrop(state) {
+  const box = list.getBoundingClientRect();
+  const inside = state.x >= box.left - 10 && state.x <= box.right + 10 &&
+    state.y >= box.top - 24 && state.y <= box.bottom + 24;
+  clearDropMark(state);
+  state.target = undefined;
+  if (!inside) return;
+  const rows = Array.from(list.querySelectorAll('.entry'));
+  const target = rows.find(row => {
+    const rect = row.getBoundingClientRect();
+    return state.y < rect.top + rect.height / 2;
+  });
+  const candidate = target ?? rows.at(-1);
+  if (!candidate || candidate === state.row) return;
+  state.after = !target;
+  state.target = candidate;
+  candidate.classList.add(state.after ? 'drop-after' : 'drop-before');
+}
+
+function scrollWhileDragging(state) {
+  const box = list.getBoundingClientRect();
+  const nearList = state.x >= box.left && state.x <= box.right &&
+    state.y >= box.top - 24 && state.y <= box.bottom + 24;
+  if (nearList && state.y < box.top + 26) list.scrollTop -= 8;
+  if (nearList && state.y > box.bottom - 26) list.scrollTop += 8;
+  markDrop(state);
+  state.frame = requestAnimationFrame(() => scrollWhileDragging(state));
+}
+
+function finishSort(state, commit) {
+  if (state.frame !== undefined) cancelAnimationFrame(state.frame);
+  const target = visible.find(item => item.id === Number(state.target?.dataset.id));
+  clearDropMark(state);
+  state.row.classList.remove('drag-source');
+  list.classList.remove('is-sorting');
+  sorting = undefined;
+  if (commit && target) moveItem(state.item, target, state.after);
+}
+
+function bindReorder(grip, row, item) {
+  grip.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || sorting) return;
+    sorting = {item, row, grip, id: event.pointerId, startX: event.clientX, startY: event.clientY};
+    grip.setPointerCapture(event.pointerId);
+    grip.focus({preventScroll: true});
+    event.preventDefault();
+  });
+  grip.addEventListener('pointermove', event => {
+    const state = sorting;
+    if (state?.grip !== grip || state.id !== event.pointerId) return;
+    state.x = event.clientX;
+    state.y = event.clientY;
+    if (state.frame !== undefined) return;
+    if (Math.hypot(state.x - state.startX, state.y - state.startY) < 5) return;
+    row.classList.add('drag-source');
+    list.classList.add('is-sorting');
+    scrollWhileDragging(state);
+  });
+  grip.addEventListener('pointerup', event => {
+    const state = sorting;
+    if (state?.grip !== grip || state.id !== event.pointerId) return;
+    if (state.frame !== undefined) {
+      state.x = event.clientX;
+      state.y = event.clientY;
+      markDrop(state);
+    }
+    finishSort(state, true);
+  });
+  grip.addEventListener('lostpointercapture', event => {
+    if (sorting?.grip === grip && sorting.id === event.pointerId) finishSort(sorting, false);
+  });
+  grip.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && sorting?.grip === grip) {
+      const pointerId = sorting.id;
+      finishSort(sorting, false);
+      if (grip.hasPointerCapture(pointerId)) grip.releasePointerCapture(pointerId);
+      return;
+    }
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    const after = event.key === 'ArrowDown';
+    const target = visible[visible.indexOf(item) + (after ? 1 : -1)];
+    if (target) moveItem(item, target, after);
+  });
+}
+
+search.addEventListener('input', () => render());
+filter.addEventListener('click', () => {
+  pinnedOnly = !pinnedOnly;
+  filter.setAttribute('aria-pressed', pinnedOnly);
+  filter.textContent = pinnedOnly ? '★ Закреплённые' : '☆ Закреплённые';
+  render();
+});
+panel.addEventListener('keydown', event => {
+  if (!visible.length || !(event.target === search || event.target.matches('.open'))) return;
+  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+  event.preventDefault();
+  const index = visible.findIndex(item => item.id === selected);
+  const next = index + (event.key === 'ArrowUp' ? -1 : 1);
+  selected = visible[Math.max(0, Math.min(next, visible.length - 1))].id;
+  updateSelection();
+  const button = list.querySelector('[data-entry="' + selected + '"]');
+  if (event.target !== search) button?.focus({preventScroll: true});
+  button?.scrollIntoView({block: 'nearest'});
+});
+
+const content = document.querySelector('.content');
+const divider = document.querySelector('#divider');
+const widthHandle = document.querySelector('#width-handle');
+const heightHandle = document.querySelector('#height-handle');
+const cornerHandle = document.querySelector('.corner-handle');
+const minHeight = 310;
+const maxHeight = 720;
+let listWidth = 48;
+
+function clamp(value, min, max) {
+  return Math.round(Math.max(min, Math.min(max, value)));
+}
+
+function widthLimits() {
+  const max = document.documentElement.clientWidth;
+  return {min: Math.min(350, max), max};
+}
+
+function updateSizeAccessibility() {
+  const {min, max} = widthLimits();
+  widthHandle.setAttribute('aria-valuemin', min);
+  widthHandle.setAttribute('aria-valuemax', max);
+  widthHandle.setAttribute('aria-valuenow', Math.round(panel.getBoundingClientRect().width));
+  heightHandle.setAttribute('aria-valuemin', minHeight);
+  heightHandle.setAttribute('aria-valuemax', maxHeight);
+  heightHandle.setAttribute('aria-valuenow', Math.round(panel.getBoundingClientRect().height));
+}
+
+function resizeWindow(width, height) {
+  const {min, max} = widthLimits();
+  if (width !== undefined) panel.style.width = clamp(width, min, max) + 'px';
+  if (height !== undefined) panel.style.height = clamp(height, minHeight, maxHeight) + 'px';
+  updateSizeAccessibility();
+}
+
+function resizePanels(percent) {
+  listWidth = clamp(percent, 28, 72);
+  content.style.setProperty('--list-width', listWidth + 'fr');
+  content.style.setProperty('--preview-width', (100 - listWidth) + 'fr');
+  divider.setAttribute('aria-valuenow', listWidth);
+}
+
+function bindDrag(handle, onMove) {
+  let drag;
+  handle.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || drag) return;
+    drag = {
+      id: event.pointerId, x: event.clientX, y: event.clientY,
+      box: panel.getBoundingClientRect(), startSplit: listWidth,
+      available: content.clientWidth - divider.offsetWidth
+    };
+    handle.setPointerCapture(event.pointerId);
+    handle.classList.add('dragging');
+    if (handle.tabIndex >= 0) handle.focus({preventScroll: true});
+    event.preventDefault();
+  });
+  handle.addEventListener('pointermove', event => {
+    if (drag?.id !== event.pointerId) return;
+    onMove(event.clientX - drag.x, event.clientY - drag.y, drag);
+  });
+  handle.addEventListener('lostpointercapture', event => {
+    if (drag?.id !== event.pointerId) return;
+    drag = undefined;
+    handle.classList.remove('dragging');
+  });
+}
+
+function bindArrows(handle, axis, step, read, write) {
+  const directions = axis === 'x' ? {ArrowLeft: -1, ArrowRight: 1} : {ArrowUp: -1, ArrowDown: 1};
+  handle.addEventListener('keydown', event => {
+    if (!Object.hasOwn(directions, event.key)) return;
+    event.preventDefault();
+    write(read() + directions[event.key] * step);
+  });
+}
+
+bindDrag(divider, (x, y, drag) => resizePanels(drag.startSplit + 100 * x / drag.available));
+bindDrag(widthHandle, (x, y, drag) => resizeWindow(drag.box.width + x, undefined));
+bindDrag(heightHandle, (x, y, drag) => resizeWindow(undefined, drag.box.height + y));
+bindDrag(cornerHandle, (x, y, drag) => resizeWindow(drag.box.width + x, drag.box.height + y));
+
+bindArrows(divider, 'x', 4, () => listWidth, resizePanels);
+bindArrows(widthHandle, 'x', 24, () => panel.getBoundingClientRect().width, width => resizeWindow(width, undefined));
+bindArrows(heightHandle, 'y', 24, () => panel.getBoundingClientRect().height, height => resizeWindow(undefined, height));
+
+window.addEventListener('resize', updateSizeAccessibility);
+updateSizeAccessibility();
+
+render();
+</script>
+</body>
+</html>
