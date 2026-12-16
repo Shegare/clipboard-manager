@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::error::Error;
-use std::io;
 use std::rc::Rc;
 use std::sync::mpsc;
 
@@ -11,6 +10,7 @@ use slint::{
 use crate::clipboard::{self, CopyRequest, Event, Failure};
 use crate::history::History;
 use crate::ipc::{Command, Reply, Server};
+use crate::tray;
 
 slint::include_modules!();
 
@@ -157,19 +157,21 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     if initial_show {
         show(&window, &history)?;
     }
-    start_listener(&server, &window, history, pending)?;
+    let dispatch = connect_commands(&window, history, pending);
+    let ipc_dispatch = dispatch.clone();
+    server.start(move |command, reply| ipc_dispatch(command, Some(reply)))?;
+    let _tray = tray::start(move |command| dispatch(command, None));
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
 
-fn start_listener(
-    server: &Server,
+fn connect_commands(
     window: &ClipboardWindow,
     history: Rc<RefCell<History>>,
     pending: Rc<Cell<Option<u64>>>,
-) -> io::Result<()> {
+) -> impl Fn(Command, Option<Reply>) + Clone + Send + 'static {
     let window_weak = window.as_weak();
-    let (commands, receiver) = mpsc::channel::<(Command, Reply)>();
+    let (commands, receiver) = mpsc::channel::<(Command, Option<Reply>)>();
     window.on_receive_commands(move || {
         let Some(window) = window_weak.upgrade() else {
             return;
@@ -181,22 +183,27 @@ fn start_listener(
                 Command::Hide => hide(&window, &pending),
                 Command::Daemon => Ok(()),
                 Command::Quit => {
-                    reply.send(slint::quit_event_loop().is_ok());
+                    let success = slint::quit_event_loop().is_ok();
+                    if let Some(reply) = reply {
+                        reply.send(success);
+                    }
                     break;
                 }
             };
             if let Err(error) = &result {
                 show_window_error(&window, error);
             }
-            reply.send(result.is_ok());
+            if let Some(reply) = reply {
+                reply.send(result.is_ok());
+            }
         }
     });
     let window_weak = window.as_weak();
-    server.start(move |command, reply| {
+    move |command, reply| {
         if commands.send((command, reply)).is_ok() {
             let _ = window_weak.upgrade_in_event_loop(|window| window.invoke_receive_commands());
         }
-    })
+    }
 }
 
 fn show(window: &ClipboardWindow, history: &RefCell<History>) -> Result<(), PlatformError> {

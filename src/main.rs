@@ -7,6 +7,7 @@ use std::process::{self, ExitCode, Stdio};
 mod clipboard;
 mod history;
 mod ipc;
+mod tray;
 mod ui;
 
 use ipc::{Command, Endpoint};
