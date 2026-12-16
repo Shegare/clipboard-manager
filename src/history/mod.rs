@@ -23,6 +23,10 @@ impl History {
         }
     }
 
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+    }
+
     pub fn move_selection(&mut self, direction: isize) {
         let next = match self.selected {
             Some(index) => index.checked_add_signed(direction),
@@ -75,5 +79,19 @@ mod tests {
         history.move_selection(1);
         history.move_selection(1);
         assert_eq!(history.selection().map(|(index, _)| index), Some(1));
+    }
+
+    #[test]
+    fn reopening_clears_selection_and_keeps_history() {
+        let mut history = History::default();
+        history.record("A".into());
+        history.record("B".into());
+        history.select(1);
+        history.clear_selection();
+
+        assert!(history.selection().is_none());
+        history.move_selection(1);
+        assert_eq!(history.selection(), Some((0, &Arc::from("B"))));
+        assert_eq!(history.entries.len(), 2);
     }
 }

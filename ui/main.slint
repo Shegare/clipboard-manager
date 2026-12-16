@@ -57,8 +57,18 @@ export component ClipboardWindow inherits Window {
     in property <string> error-message;
     callback activate(int);
     callback navigate(int);
-    callback copy-selection();
+    out property <int> initial-width: 720;
+    out property <int> initial-height: 440;
+    callback copy-selection(bool);
+    callback dismiss();
     callback receive-events();
+    callback receive-commands();
+
+    public function reset-view() {
+        history.content-y = 0px;
+        preview.content-y = 0px;
+        keyboard.focus();
+    }
 
     public function reveal-selection() {
         history.ensure-row-visible(root.selected-index, ScrollBehavior.instant);
@@ -74,8 +84,8 @@ export component ClipboardWindow inherits Window {
 
     title: "Менеджер буфера обмена";
     no-frame: true;
-    preferred-width: 720px;
-    preferred-height: 440px;
+    preferred-width: root.initial-width * 1px;
+    preferred-height: root.initial-height * 1px;
     min-width: 350px;
     min-height: 310px;
     background: transparent;
@@ -184,10 +194,21 @@ export component ClipboardWindow inherits Window {
                 root.navigate(1);
                 return accept;
             }
-            if (event.text == Key.Return
-                || (event.modifiers.control
-                    && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С"))) {
-                root.copy-selection();
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                if (!event.repeat) {
+                    root.copy-selection(true);
+                }
+                return accept;
+            }
+            if (event.modifiers.control
+                && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С")) {
+                if (!event.repeat) {
+                    root.copy-selection(false);
+                }
                 return accept;
             }
             return reject;

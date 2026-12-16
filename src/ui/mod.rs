@@ -1,22 +1,30 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::error::Error;
+use std::io;
 use std::rc::Rc;
 use std::sync::mpsc;
 
-use slint::{ComponentHandle, SharedString, VecModel};
+use slint::{
+    CloseRequestResponse, ComponentHandle, LogicalSize, PlatformError, SharedString, VecModel,
+};
 
-use crate::clipboard::{self, Event};
+use crate::clipboard::{self, CopyRequest, Event};
 use crate::history::History;
+use crate::ipc::{Command, Reply, Server};
 
 slint::include_modules!();
 
-pub fn run() -> Result<(), slint::PlatformError> {
+pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let window = ClipboardWindow::new()?;
+    slint::set_xdg_app_id("clipboard-manager")?;
     let history = Rc::new(RefCell::new(History::default()));
+    let pending = Rc::new(Cell::new(None));
     let rows = Rc::new(VecModel::default());
     window.set_entries(rows.clone().into());
 
     let weak_window = window.as_weak();
     let clipboard_history = history.clone();
+    let clipboard_pending = pending.clone();
     let (events, receiver) = mpsc::channel();
     window.on_receive_events(move || {
         let Some(window) = weak_window.upgrade() else {
@@ -35,8 +43,16 @@ pub fn run() -> Result<(), slint::PlatformError> {
                     }
                 }
                 Event::Unavailable(error) => {
+                    clipboard_pending.set(None);
+                    eprintln!("clipboard-manager: Буфер обмена недоступен. {error}");
                     window.set_error_message(format!("Буфер обмена недоступен. {error}").into());
                 }
+                Event::Confirmed(id) if clipboard_pending.get() == Some(id) => {
+                    if let Err(error) = hide(&window, &clipboard_pending) {
+                        show_window_error(&window, &error);
+                    }
+                }
+                Event::Confirmed(_) => {}
             }
         }
     });
@@ -53,15 +69,30 @@ pub fn run() -> Result<(), slint::PlatformError> {
 
     let copy_window = window.as_weak();
     let copy_history = history.clone();
-    window.on_copy_selection(move || {
+    let copy_pending = pending.clone();
+    let sequence = Cell::new(0);
+    window.on_copy_selection(move |confirm| {
+        if copy_pending.get().is_some() {
+            return;
+        }
         let history = copy_history.borrow();
         if let Some((_, text)) = history.selection()
             && let Some(window) = copy_window.upgrade()
         {
+            let confirmation = confirm.then(|| {
+                let id = sequence.get() + 1;
+                sequence.set(id);
+                id
+            });
+            let request = CopyRequest {
+                text: text.clone(),
+                confirmation,
+            };
             if clipboard
                 .as_ref()
-                .is_ok_and(|sender| sender.send(text.clone()).is_ok())
+                .is_ok_and(|sender| sender.send(request).is_ok())
             {
+                copy_pending.set(confirmation);
                 window.set_error_message(SharedString::default());
             } else {
                 window.set_error_message("Не удалось скопировать текст в буфер обмена".into());
@@ -76,7 +107,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
             return;
         };
         if index == window.get_selected_index() {
-            window.invoke_copy_selection();
+            window.invoke_copy_selection(true);
         } else if let Ok(index) = usize::try_from(index) {
             let mut history = activate_history.borrow_mut();
             history.select(index);
@@ -85,9 +116,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
     });
 
     let navigation_window = window.as_weak();
+    let navigation_history = history.clone();
     window.on_navigate(move |direction| {
         if let Some(window) = navigation_window.upgrade() {
-            let mut history = history.borrow_mut();
+            let mut history = navigation_history.borrow_mut();
             history.move_selection(direction as isize);
             show_selection(&window, &history);
             if history.selection().is_some() {
@@ -96,7 +128,89 @@ pub fn run() -> Result<(), slint::PlatformError> {
         }
     });
 
-    window.run()
+    let dismiss_window = window.as_weak();
+    let dismiss_pending = pending.clone();
+    window.on_dismiss(move || {
+        if let Some(window) = dismiss_window.upgrade()
+            && let Err(error) = hide(&window, &dismiss_pending)
+        {
+            show_window_error(&window, &error);
+        }
+    });
+
+    let close_pending = pending.clone();
+    window.window().on_close_requested(move || {
+        close_pending.set(None);
+        CloseRequestResponse::HideWindow
+    });
+
+    if initial_show {
+        show(&window, &history)?;
+    }
+    start_listener(&server, &window, history, pending)?;
+    slint::run_event_loop_until_quit()?;
+    Ok(())
+}
+
+fn start_listener(
+    server: &Server,
+    window: &ClipboardWindow,
+    history: Rc<RefCell<History>>,
+    pending: Rc<Cell<Option<u64>>>,
+) -> io::Result<()> {
+    let window_weak = window.as_weak();
+    let (commands, receiver) = mpsc::channel::<(Command, Reply)>();
+    window.on_receive_commands(move || {
+        let Some(window) = window_weak.upgrade() else {
+            return;
+        };
+        for (command, reply) in receiver.try_iter() {
+            let result = match command {
+                Command::Show => show(&window, &history),
+                Command::Hide => hide(&window, &pending),
+                Command::Daemon => Ok(()),
+                Command::Quit => {
+                    reply.send(slint::quit_event_loop().is_ok());
+                    break;
+                }
+            };
+            if let Err(error) = &result {
+                show_window_error(&window, error);
+            }
+            reply.send(result.is_ok());
+        }
+    });
+    let window_weak = window.as_weak();
+    server.start(move |command, reply| {
+        if commands.send((command, reply)).is_ok() {
+            let _ = window_weak.upgrade_in_event_loop(|window| window.invoke_receive_commands());
+        }
+    })
+}
+
+fn show(window: &ClipboardWindow, history: &RefCell<History>) -> Result<(), PlatformError> {
+    if !window.window().is_visible() {
+        history.borrow_mut().clear_selection();
+        window.set_selected_index(-1);
+        window.set_preview_text(SharedString::default());
+        window.window().set_size(LogicalSize::new(
+            window.get_initial_width() as f32,
+            window.get_initial_height() as f32,
+        ));
+        window.invoke_reset_view();
+        window.show()?;
+    }
+    Ok(())
+}
+
+fn hide(window: &ClipboardWindow, pending: &Cell<Option<u64>>) -> Result<(), PlatformError> {
+    pending.set(None);
+    window.hide()
+}
+
+fn show_window_error(window: &ClipboardWindow, error: &PlatformError) {
+    eprintln!("clipboard-manager: {error}");
+    window.set_error_message(format!("Ошибка окна: {error}").into());
 }
 
 fn show_selection(window: &ClipboardWindow, history: &History) {

@@ -15,7 +15,7 @@ use calloop_wayland_source::WaylandSource;
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::pipe::{PipeFlags, pipe_with};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_registry, wl_seat::WlSeat};
+use wayland_client::protocol::{wl_callback, wl_registry, wl_seat::WlSeat};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
 };
@@ -33,10 +33,16 @@ const READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub enum Event {
     Captured(Arc<str>),
+    Confirmed(u64),
     Unavailable(String),
 }
 
-pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<Arc<str>>> {
+pub struct CopyRequest {
+    pub text: Arc<str>,
+    pub confirmation: Option<u64>,
+}
+
+pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<CopyRequest>> {
     let (sender, commands) = channel::channel();
     thread::Builder::new()
         .name("wayland-clipboard".into())
@@ -49,7 +55,7 @@ pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<Arc<s
     Ok(sender)
 }
 
-fn run(commands: Channel<Arc<str>>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<dyn Error>> {
+fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<dyn Error>> {
     let connection = Connection::connect_to_env()
         .map_err(|error| format!("Нет подключения к Wayland ({error})"))?;
     let (globals, queue) = registry_queue_init::<State>(&connection)?;
@@ -62,9 +68,15 @@ fn run(commands: Channel<Arc<str>>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box
 
     let mut event_loop = EventLoop::try_new()?;
     let handle = event_loop.handle();
+    let display = connection.display();
     WaylandSource::new(connection, queue).insert(handle.clone())?;
-    handle.insert_source(commands, |command, (), state| match command {
-        channel::Event::Msg(text) => state.publish(text),
+    handle.insert_source(commands, move |command, (), state| match command {
+        channel::Event::Msg(copy) => {
+            state.publish(copy.text);
+            if let Some(confirmation) = copy.confirmation {
+                display.sync(&state.queue_handle, confirmation);
+            }
+        }
         channel::Event::Closed => state.stopped = true,
     })?;
     let mut state = State {
@@ -351,6 +363,19 @@ impl Dispatch<ExtDataControlSourceV1, Arc<str>> for State {
 
 delegate_noop!(State: ignore ExtDataControlManagerV1);
 delegate_noop!(State: ignore WlSeat);
+
+impl Dispatch<wl_callback::WlCallback, u64> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        confirmation: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        (state.notify)(Event::Confirmed(*confirmation));
+    }
+}
 
 #[cfg(test)]
 mod tests {
