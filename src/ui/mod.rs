@@ -176,7 +176,8 @@ fn start_listener(
         };
         for (command, reply) in receiver.try_iter() {
             let result = match command {
-                Command::Show => show(&window, &history),
+                Command::Toggle if window.window().is_visible() => hide(&window, &pending),
+                Command::Show | Command::Toggle => show(&window, &history),
                 Command::Hide => hide(&window, &pending),
                 Command::Daemon => Ok(()),
                 Command::Quit => {

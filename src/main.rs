@@ -11,6 +11,8 @@ mod ui;
 
 use ipc::{Command, Endpoint};
 
+const USAGE: &str = "Usage: clipboard-manager [show|toggle|daemon|hide|quit]";
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -25,16 +27,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let argument = args.next();
     if args.next().is_some() {
-        return Err("Usage: clipboard-manager [show|daemon|hide|quit]".into());
+        return Err(USAGE.into());
     }
     let command = match argument.as_deref() {
         None => Some(Command::Show),
         Some(value) if value == "show" => Some(Command::Show),
+        Some(value) if value == "toggle" => Some(Command::Toggle),
         Some(value) if value == "daemon" => Some(Command::Daemon),
         Some(value) if value == "hide" => Some(Command::Hide),
         Some(value) if value == "quit" => Some(Command::Quit),
         Some(value) if value == "--serve" => None,
-        _ => return Err("Usage: clipboard-manager [show|daemon|hide|quit]".into()),
+        _ => return Err(USAGE.into()),
     };
 
     let endpoint = Endpoint::from_environment()?;
@@ -48,7 +51,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     match command {
-        Command::Show => ui::run(endpoint.listen(lock)?, true)?,
+        Command::Show | Command::Toggle => ui::run(endpoint.listen(lock)?, true)?,
         Command::Daemon => {
             drop(lock);
             start_daemon(&endpoint)?;

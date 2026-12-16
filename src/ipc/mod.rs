@@ -19,6 +19,7 @@ pub enum Command {
     Daemon,
     Hide,
     Quit,
+    Toggle,
 }
 
 impl Command {
@@ -28,6 +29,7 @@ impl Command {
             2 => Some(Self::Daemon),
             3 => Some(Self::Hide),
             4 => Some(Self::Quit),
+            5 => Some(Self::Toggle),
             _ => None,
         }
     }
@@ -105,16 +107,28 @@ impl Endpoint {
     }
 
     fn send(&self, command: Command) -> io::Result<bool> {
-        match self.exchange(command) {
-            Ok(()) => Ok(true),
+        let stream = match UnixStream::connect(&self.socket) {
+            Ok(stream) => stream,
             Err(error)
                 if matches!(
                     error.kind(),
-                    ErrorKind::NotFound
-                        | ErrorKind::ConnectionRefused
-                        | ErrorKind::ConnectionReset
-                        | ErrorKind::BrokenPipe
-                        | ErrorKind::UnexpectedEof
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        match Self::exchange(stream, command) {
+            Ok(()) => Ok(true),
+            // A second toggle could undo the first when only the reply was lost.
+            Err(error) if command == Command::Toggle => Err(io::Error::other(format!(
+                "The toggle command could not be confirmed: {error}"
+            ))),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
                 ) =>
             {
                 Ok(false)
@@ -123,8 +137,7 @@ impl Endpoint {
         }
     }
 
-    fn exchange(&self, command: Command) -> io::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket)?;
+    fn exchange(mut stream: UnixStream, command: Command) -> io::Result<()> {
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         stream.write_all(&[command as u8])?;
@@ -228,11 +241,17 @@ mod tests {
 
     #[test]
     fn command_encoding_accepts_only_supported_commands() {
-        for command in [Command::Show, Command::Daemon, Command::Hide, Command::Quit] {
+        for command in [
+            Command::Show,
+            Command::Daemon,
+            Command::Hide,
+            Command::Quit,
+            Command::Toggle,
+        ] {
             assert_eq!(Command::decode(command as u8), Some(command));
         }
         assert_eq!(Command::decode(0), None);
-        assert_eq!(Command::decode(5), None);
+        assert_eq!(Command::decode(6), None);
     }
 
     #[test]
@@ -254,6 +273,20 @@ mod tests {
         assert_eq!(Command::decode(byte[0]), Some(Command::Show));
         Reply(stream).send(true);
         assert!(client.join().unwrap().is_none());
+
+        let second = Endpoint::new(&runtime, &display).unwrap();
+        let client = thread::spawn(move || second.route(Command::Toggle).unwrap_err());
+        let (mut stream, _) = server.listener.accept().unwrap();
+        stream.read_exact(&mut byte).unwrap();
+        assert_eq!(Command::decode(byte[0]), Some(Command::Toggle));
+        drop(stream);
+        assert!(
+            client
+                .join()
+                .unwrap()
+                .to_string()
+                .contains("toggle command could not be confirmed")
+        );
 
         let socket = server.socket.clone();
         drop(server);
