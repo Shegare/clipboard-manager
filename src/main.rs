@@ -25,7 +25,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let argument = args.next();
     if args.next().is_some() {
-        return Err("Использование: clipboard-manager [show|daemon|hide|quit]".into());
+        return Err("Usage: clipboard-manager [show|daemon|hide|quit]".into());
     }
     let command = match argument.as_deref() {
         None => Some(Command::Show),
@@ -34,7 +34,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some(value) if value == "hide" => Some(Command::Hide),
         Some(value) if value == "quit" => Some(Command::Quit),
         Some(value) if value == "--serve" => None,
-        _ => return Err("Использование: clipboard-manager [show|daemon|hide|quit]".into()),
+        _ => return Err("Usage: clipboard-manager [show|daemon|hide|quit]".into()),
     };
 
     let endpoint = Endpoint::from_environment()?;
@@ -71,7 +71,7 @@ fn start_daemon(endpoint: &Endpoint) -> io::Result<()> {
             && !status.success()
         {
             return Err(io::Error::other(format!(
-                "Не удалось запустить фоновый процесс ({status})"
+                "Failed to start the background process ({status})"
             )));
         }
         Ok(())

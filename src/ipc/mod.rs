@@ -43,10 +43,10 @@ impl Endpoint {
         let runtime = env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
-            .ok_or_else(|| io::Error::other("Нужен абсолютный путь XDG_RUNTIME_DIR"))?;
+            .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR must be an absolute path"))?;
         let display = env::var_os("WAYLAND_DISPLAY")
             .filter(|name| !name.is_empty())
-            .ok_or_else(|| io::Error::other("Переменная WAYLAND_DISPLAY не задана"))?;
+            .ok_or_else(|| io::Error::other("WAYLAND_DISPLAY is not set"))?;
         Self::new(&runtime, &runtime.join(display))
     }
 
@@ -134,7 +134,7 @@ impl Endpoint {
             Ok(())
         } else {
             Err(io::Error::other(format!(
-                "Не удалось выполнить команду {command:?}"
+                "Failed to execute the {command:?} command"
             )))
         }
     }
@@ -164,7 +164,7 @@ fn wait_until_ready<T>(mut check: impl FnMut() -> io::Result<Option<T>>) -> io::
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 ErrorKind::TimedOut,
-                "Менеджер буфера обмена не ответил",
+                "The clipboard manager did not respond",
             ));
         }
         thread::sleep(RETRY_DELAY);
@@ -191,7 +191,7 @@ impl Server {
                         Ok(stream) => stream,
                         Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                         Err(error) => {
-                            eprintln!("clipboard-manager: Ошибка локального сокета. {error}");
+                            eprintln!("clipboard-manager: Local socket error: {error}");
                             break;
                         }
                     };

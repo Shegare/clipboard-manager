@@ -34,7 +34,15 @@ const READ_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum Event {
     Captured(Arc<str>),
     Confirmed(u64),
-    Unavailable(String),
+    Unavailable(Failure),
+}
+
+pub enum Failure {
+    Connection,
+    MissingProtocol,
+    Monitoring,
+    MonitoringStopped,
+    Transfer,
 }
 
 pub struct CopyRequest {
@@ -49,20 +57,32 @@ pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<CopyR
         .spawn(move || {
             let notify: Rc<dyn Fn(Event)> = Rc::new(notify);
             if let Err(error) = run(commands, notify.clone()) {
-                notify(Event::Unavailable(error.to_string()));
+                eprintln!("clipboard-manager: Clipboard monitoring failed: {error}");
+                notify(Event::Unavailable(Failure::Monitoring));
             }
         })?;
     Ok(sender)
 }
 
 fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<dyn Error>> {
-    let connection = Connection::connect_to_env()
-        .map_err(|error| format!("Нет подключения к Wayland ({error})"))?;
+    let connection = match Connection::connect_to_env() {
+        Ok(connection) => connection,
+        Err(error) => {
+            eprintln!("clipboard-manager: Failed to connect to Wayland: {error}");
+            notify(Event::Unavailable(Failure::Connection));
+            return Ok(());
+        }
+    };
     let (globals, queue) = registry_queue_init::<State>(&connection)?;
     let queue_handle = queue.handle();
-    let manager: ExtDataControlManagerV1 = globals
-        .bind(&queue_handle, 1..=1, ())
-        .map_err(|_| "Композитор не предоставляет ext-data-control-v1")?;
+    let manager: ExtDataControlManagerV1 = match globals.bind(&queue_handle, 1..=1, ()) {
+        Ok(manager) => manager,
+        Err(error) => {
+            eprintln!("clipboard-manager: Failed to bind ext-data-control-v1: {error}");
+            notify(Event::Unavailable(Failure::MissingProtocol));
+            return Ok(());
+        }
+    };
     let seat: WlSeat = globals.bind(&queue_handle, 1..=1, ())?;
     let device = manager.get_data_device(&seat, &queue_handle, ());
 
@@ -314,7 +334,8 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
             device::Event::PrimarySelection { id: Some(offer) } => offer.destroy(),
             device::Event::Finished => {
                 state.stopped = true;
-                (state.notify)(Event::Unavailable("Наблюдение за буфером завершено".into()));
+                eprintln!("clipboard-manager: The compositor stopped clipboard monitoring.");
+                (state.notify)(Event::Unavailable(Failure::MonitoringStopped));
             }
             _ => {}
         }
@@ -350,9 +371,8 @@ impl Dispatch<ExtDataControlSourceV1, Arc<str>> for State {
         match event {
             source::Event::Send { mime_type, fd } if mime_type != state.own_mime => {
                 if let Err(error) = state.send(fd, text.clone()) {
-                    (state.notify)(Event::Unavailable(format!(
-                        "Ошибка передачи текста ({error})"
-                    )));
+                    eprintln!("clipboard-manager: Clipboard text transfer failed: {error}");
+                    (state.notify)(Event::Unavailable(Failure::Transfer));
                 }
             }
             source::Event::Cancelled => source.destroy(),

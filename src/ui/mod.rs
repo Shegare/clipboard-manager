@@ -8,7 +8,7 @@ use slint::{
     CloseRequestResponse, ComponentHandle, LogicalSize, PlatformError, SharedString, VecModel,
 };
 
-use crate::clipboard::{self, CopyRequest, Event};
+use crate::clipboard::{self, CopyRequest, Event, Failure};
 use crate::history::History;
 use crate::ipc::{Command, Reply, Server};
 
@@ -42,10 +42,18 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                Event::Unavailable(error) => {
+                Event::Unavailable(failure) => {
                     clipboard_pending.set(None);
-                    eprintln!("clipboard-manager: Буфер обмена недоступен. {error}");
-                    window.set_error_message(format!("Буфер обмена недоступен. {error}").into());
+                    let message = match failure {
+                        Failure::Connection => "Нет подключения к Wayland",
+                        Failure::MissingProtocol => {
+                            "Композитор не предоставляет ext-data-control-v1"
+                        }
+                        Failure::Monitoring => "Наблюдение за буфером обмена недоступно",
+                        Failure::MonitoringStopped => "Наблюдение за буфером обмена завершено",
+                        Failure::Transfer => "Не удалось передать текст из буфера обмена",
+                    };
+                    window.set_error_message(message.into());
                 }
                 Event::Confirmed(id) if clipboard_pending.get() == Some(id) => {
                     if let Err(error) = hide(&window, &clipboard_pending) {
@@ -64,7 +72,8 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         }
     });
     if let Err(error) = &clipboard {
-        window.set_error_message(format!("Не удалось запустить наблюдение. {error}").into());
+        eprintln!("clipboard-manager: Failed to start clipboard monitoring: {error}");
+        window.set_error_message("Не удалось запустить наблюдение за буфером обмена".into());
     }
 
     let copy_window = window.as_weak();
@@ -95,6 +104,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                 copy_pending.set(confirmation);
                 window.set_error_message(SharedString::default());
             } else {
+                eprintln!("clipboard-manager: Clipboard service is unavailable for copying.");
                 window.set_error_message("Не удалось скопировать текст в буфер обмена".into());
             }
         }
@@ -209,8 +219,8 @@ fn hide(window: &ClipboardWindow, pending: &Cell<Option<u64>>) -> Result<(), Pla
 }
 
 fn show_window_error(window: &ClipboardWindow, error: &PlatformError) {
-    eprintln!("clipboard-manager: {error}");
-    window.set_error_message(format!("Ошибка окна: {error}").into());
+    eprintln!("clipboard-manager: Window operation failed: {error}");
+    window.set_error_message("Не удалось изменить состояние окна".into());
 }
 
 fn show_selection(window: &ClipboardWindow, history: &History) {
