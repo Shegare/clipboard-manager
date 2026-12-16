@@ -7,12 +7,18 @@ use slint::{
     CloseRequestResponse, ComponentHandle, LogicalSize, PlatformError, SharedString, VecModel,
 };
 
-use crate::clipboard::{self, CopyRequest, Event, Failure};
+use crate::clipboard::{self, CopyRequest, Failure};
 use crate::history::History;
 use crate::ipc::{Command, Reply, Server};
-use crate::tray;
+use crate::{storage, tray};
 
 slint::include_modules!();
+
+enum Event {
+    History(storage::Event),
+    ClipboardUnavailable(Failure),
+    Copied(u64),
+}
 
 pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let window = ClipboardWindow::new()?;
@@ -24,9 +30,9 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let (tray_visibility, visibility_changes) = mpsc::channel();
 
     let weak_window = window.as_weak();
-    let clipboard_history = history.clone();
-    let clipboard_pending = pending.clone();
-    let clipboard_visibility = tray_visibility.clone();
+    let event_history = history.clone();
+    let event_pending = pending.clone();
+    let event_visibility = tray_visibility.clone();
     let (events, receiver) = mpsc::channel();
     window.on_receive_events(move || {
         let Some(window) = weak_window.upgrade() else {
@@ -34,18 +40,36 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         };
         for event in receiver.try_iter() {
             match event {
-                Event::Captured(text) => {
-                    let mut history = clipboard_history.borrow_mut();
-                    if history.record(text.clone()) {
-                        rows.insert(0, summarize(&text));
-                        window.invoke_on_prepend();
-                        if let Some((index, _)) = history.selection() {
-                            window.set_selected_index(index as i32);
+                Event::History(storage::Event::Loaded(entries)) => {
+                    rows.set_vec(
+                        entries
+                            .iter()
+                            .map(|entry| summarize(&entry.text))
+                            .collect::<Vec<_>>(),
+                    );
+                    let mut history = event_history.borrow_mut();
+                    history.replace(entries);
+                    sync_selection_index(&window, &history);
+                }
+                Event::History(storage::Event::Changed(change)) => {
+                    let mut history = event_history.borrow_mut();
+                    for id in change.removed {
+                        if let Some(index) = history.remove(id) {
+                            rows.remove(index);
                         }
                     }
+                    if let Some(entry) = change.added {
+                        rows.insert(0, summarize(&entry.text));
+                        history.prepend(entry);
+                        window.invoke_on_prepend();
+                    }
+                    sync_selection_index(&window, &history);
                 }
-                Event::Unavailable(failure) => {
-                    clipboard_pending.set(None);
+                Event::History(storage::Event::Unavailable) => {
+                    window.set_error_message("Не удалось сохранить или загрузить историю".into());
+                }
+                Event::ClipboardUnavailable(failure) => {
+                    event_pending.set(None);
                     let message = match failure {
                         Failure::Connection => "Нет подключения к Wayland",
                         Failure::MissingProtocol => {
@@ -57,21 +81,47 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     };
                     window.set_error_message(message.into());
                 }
-                Event::Confirmed(id) if clipboard_pending.get() == Some(id) => {
-                    if let Err(error) = hide(&window, &clipboard_pending, &clipboard_visibility) {
+                Event::Copied(id) if event_pending.get() == Some(id) => {
+                    if let Err(error) = hide(&window, &event_pending, &event_visibility) {
                         show_window_error(&window, &error);
                     }
                 }
-                Event::Confirmed(_) => {}
+                Event::Copied(_) => {}
             }
         }
     });
 
-    let clipboard_window = window.as_weak();
-    let clipboard = clipboard::start(move |event| {
+    let event_window = window.as_weak();
+    let notify = move |event| {
         if events.send(event).is_ok() {
-            let _ = clipboard_window.upgrade_in_event_loop(|window| window.invoke_receive_events());
+            let _ = event_window.upgrade_in_event_loop(|window| window.invoke_receive_events());
         }
+    };
+    let notify_history = notify.clone();
+    let storage = storage::Worker::start(move |event| notify_history(Event::History(event)));
+    if let Err(error) = &storage {
+        eprintln!("clipboard-manager: Failed to start history storage: {error}");
+        notify(Event::History(storage::Event::Unavailable));
+    }
+    let recorder = storage.as_ref().ok().map(storage::Worker::recorder);
+    let clipboard = clipboard::start(move |event| match event {
+        clipboard::Event::Captured { text, initial } => {
+            if let Some(recorder) = &recorder {
+                recorder.capture(text, initial);
+            }
+        }
+        clipboard::Event::Confirmed {
+            entry_id,
+            hide_request,
+        } => {
+            if let Some(recorder) = &recorder {
+                recorder.copied(entry_id);
+            }
+            if let Some(id) = hide_request {
+                notify(Event::Copied(id));
+            }
+        }
+        clipboard::Event::Unavailable(failure) => notify(Event::ClipboardUnavailable(failure)),
     });
     if let Err(error) = &clipboard {
         eprintln!("clipboard-manager: Failed to start clipboard monitoring: {error}");
@@ -87,23 +137,24 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             return;
         }
         let history = copy_history.borrow();
-        if let Some((_, text)) = history.selection()
+        if let Some((_, entry)) = history.selection()
             && let Some(window) = copy_window.upgrade()
         {
-            let confirmation = confirm.then(|| {
+            let hide_request = confirm.then(|| {
                 let id = sequence.get() + 1;
                 sequence.set(id);
                 id
             });
             let request = CopyRequest {
-                text: text.clone(),
-                confirmation,
+                entry_id: entry.id,
+                text: entry.text.clone(),
+                hide_request,
             };
             if clipboard
                 .as_ref()
                 .is_ok_and(|sender| sender.send(request).is_ok())
             {
-                copy_pending.set(confirmation);
+                copy_pending.set(hide_request);
                 window.set_error_message(SharedString::default());
             } else {
                 eprintln!("clipboard-manager: Clipboard service is unavailable for copying.");
@@ -162,7 +213,14 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     if initial_show {
         show(&window, &history, &tray_visibility)?;
     }
-    let dispatch = connect_commands(&window, history, pending, tray_visibility);
+    let quit_reply = Rc::new(Cell::new(None));
+    let dispatch = connect_commands(
+        &window,
+        history,
+        pending,
+        tray_visibility,
+        quit_reply.clone(),
+    );
     let ipc_dispatch = dispatch.clone();
     server.start(move |command, reply| ipc_dispatch(command, Some(reply)))?;
     tray::start(
@@ -172,8 +230,13 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             dispatch(command, None);
         },
     );
-    slint::run_event_loop_until_quit()?;
-    Ok(())
+    let result = slint::run_event_loop_until_quit();
+    drop(storage);
+    drop(server);
+    if let Some(reply) = quit_reply.take() {
+        reply.send(result.is_ok());
+    }
+    result.map_err(Into::into)
 }
 
 fn connect_commands(
@@ -181,6 +244,7 @@ fn connect_commands(
     history: Rc<RefCell<History>>,
     pending: Rc<Cell<Option<u64>>>,
     tray_visibility: Sender<bool>,
+    quit_reply: Rc<Cell<Option<Reply>>>,
 ) -> impl Fn(Command, Option<Reply>) + Clone + Send + 'static {
     let window_weak = window.as_weak();
     let (commands, receiver) = mpsc::channel::<(Command, Option<Reply>)>();
@@ -197,11 +261,14 @@ fn connect_commands(
                 Command::Hide => hide(&window, &pending, &tray_visibility),
                 Command::Daemon => Ok(()),
                 Command::Quit => {
-                    let success = slint::quit_event_loop().is_ok();
-                    if let Some(reply) = reply {
-                        reply.send(success);
+                    if slint::quit_event_loop().is_ok() {
+                        quit_reply.set(reply);
+                        break;
                     }
-                    break;
+                    if let Some(reply) = reply {
+                        reply.send(false);
+                    }
+                    continue;
                 }
             };
             if let Err(error) = &result {
@@ -257,9 +324,18 @@ fn show_window_error(window: &ClipboardWindow, error: &PlatformError) {
 }
 
 fn show_selection(window: &ClipboardWindow, history: &History) {
-    if let Some((index, text)) = history.selection() {
+    sync_selection_index(window, history);
+    if let Some((_, entry)) = history.selection() {
+        window.set_preview_text(entry.text.as_ref().into());
+    }
+}
+
+fn sync_selection_index(window: &ClipboardWindow, history: &History) {
+    if let Some((index, _)) = history.selection() {
         window.set_selected_index(index as i32);
-        window.set_preview_text(text.as_ref().into());
+    } else {
+        window.set_selected_index(-1);
+        window.set_preview_text(SharedString::default());
     }
 }
 

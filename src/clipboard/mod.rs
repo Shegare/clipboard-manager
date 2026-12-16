@@ -26,14 +26,21 @@ use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_source_v1::{self as source, ExtDataControlSourceV1},
 };
 
+use crate::storage::MAX_TEXT_BYTES;
+
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
-const MAX_TEXT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_PENDING_READS: usize = 16;
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub enum Event {
-    Captured(Arc<str>),
-    Confirmed(u64),
+    Captured {
+        text: Arc<str>,
+        initial: bool,
+    },
+    Confirmed {
+        entry_id: i64,
+        hide_request: Option<u64>,
+    },
     Unavailable(Failure),
 }
 
@@ -46,8 +53,17 @@ pub enum Failure {
 }
 
 pub struct CopyRequest {
+    pub entry_id: i64,
     pub text: Arc<str>,
-    pub confirmation: Option<u64>,
+    pub hide_request: Option<u64>,
+}
+
+enum WaylandSync {
+    InitialSelection,
+    Copied {
+        entry_id: i64,
+        hide_request: Option<u64>,
+    },
 }
 
 pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<CopyRequest>> {
@@ -89,13 +105,18 @@ fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), 
     let mut event_loop = EventLoop::try_new()?;
     let handle = event_loop.handle();
     let display = connection.display();
+    display.sync(&queue_handle, WaylandSync::InitialSelection);
     WaylandSource::new(connection, queue).insert(handle.clone())?;
     handle.insert_source(commands, move |command, (), state| match command {
         channel::Event::Msg(copy) => {
             state.publish(copy.text);
-            if let Some(confirmation) = copy.confirmation {
-                display.sync(&state.queue_handle, confirmation);
-            }
+            display.sync(
+                &state.queue_handle,
+                WaylandSync::Copied {
+                    entry_id: copy.entry_id,
+                    hide_request: copy.hide_request,
+                },
+            );
         }
         channel::Event::Closed => state.stopped = true,
     })?;
@@ -107,6 +128,7 @@ fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), 
         notify,
         own_mime: format!("application/x-clipboard-manager-{}", std::process::id()),
         generation: 0,
+        receiving_initial_selection: true,
         captures: VecDeque::new(),
         backup: None,
         selection_empty: false,
@@ -132,6 +154,7 @@ fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), 
 
 struct Capture {
     generation: u64,
+    initial: bool,
     deadline: Instant,
     transfer: Option<RegistrationToken>,
     text: Option<Arc<str>>,
@@ -145,6 +168,7 @@ struct State {
     notify: Rc<dyn Fn(Event)>,
     own_mime: String,
     generation: u64,
+    receiving_initial_selection: bool,
     captures: VecDeque<Capture>,
     backup: Option<Arc<str>>,
     selection_empty: bool,
@@ -183,6 +207,7 @@ impl State {
         if let Ok(transfer) = self.receive(offer, mime) {
             self.captures.push_back(Capture {
                 generation: self.generation,
+                initial: self.receiving_initial_selection,
                 deadline: Instant::now() + READ_TIMEOUT,
                 transfer: Some(transfer),
                 text: None,
@@ -254,7 +279,10 @@ impl State {
             if capture.generation == self.generation {
                 self.backup = Some(text.clone());
             }
-            (self.notify)(Event::Captured(text));
+            (self.notify)(Event::Captured {
+                text,
+                initial: capture.initial,
+            });
         }
     }
 
@@ -384,16 +412,27 @@ impl Dispatch<ExtDataControlSourceV1, Arc<str>> for State {
 delegate_noop!(State: ignore ExtDataControlManagerV1);
 delegate_noop!(State: ignore WlSeat);
 
-impl Dispatch<wl_callback::WlCallback, u64> for State {
+impl Dispatch<wl_callback::WlCallback, WaylandSync> for State {
     fn event(
         state: &mut Self,
         _: &wl_callback::WlCallback,
         _: wl_callback::Event,
-        confirmation: &u64,
+        sync: &WaylandSync,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        (state.notify)(Event::Confirmed(*confirmation));
+        match *sync {
+            WaylandSync::InitialSelection => state.receiving_initial_selection = false,
+            WaylandSync::Copied {
+                entry_id,
+                hide_request,
+            } => {
+                (state.notify)(Event::Confirmed {
+                    entry_id,
+                    hide_request,
+                });
+            }
+        }
     }
 }
 
