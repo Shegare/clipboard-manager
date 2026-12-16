@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Sender};
 
 use slint::{
     CloseRequestResponse, ComponentHandle, LogicalSize, PlatformError, SharedString, VecModel,
@@ -21,10 +21,12 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let pending = Rc::new(Cell::new(None));
     let rows = Rc::new(VecModel::default());
     window.set_entries(rows.clone().into());
+    let (tray_visibility, visibility_changes) = mpsc::channel();
 
     let weak_window = window.as_weak();
     let clipboard_history = history.clone();
     let clipboard_pending = pending.clone();
+    let clipboard_visibility = tray_visibility.clone();
     let (events, receiver) = mpsc::channel();
     window.on_receive_events(move || {
         let Some(window) = weak_window.upgrade() else {
@@ -56,7 +58,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     window.set_error_message(message.into());
                 }
                 Event::Confirmed(id) if clipboard_pending.get() == Some(id) => {
-                    if let Err(error) = hide(&window, &clipboard_pending) {
+                    if let Err(error) = hide(&window, &clipboard_pending, &clipboard_visibility) {
                         show_window_error(&window, &error);
                     }
                 }
@@ -140,27 +142,36 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
 
     let dismiss_window = window.as_weak();
     let dismiss_pending = pending.clone();
+    let dismiss_visibility = tray_visibility.clone();
     window.on_dismiss(move || {
         if let Some(window) = dismiss_window.upgrade()
-            && let Err(error) = hide(&window, &dismiss_pending)
+            && let Err(error) = hide(&window, &dismiss_pending, &dismiss_visibility)
         {
             show_window_error(&window, &error);
         }
     });
 
-    let close_pending = pending.clone();
+    let close_window = window.as_weak();
     window.window().on_close_requested(move || {
-        close_pending.set(None);
-        CloseRequestResponse::HideWindow
+        if let Some(window) = close_window.upgrade() {
+            window.invoke_dismiss();
+        }
+        CloseRequestResponse::KeepWindowShown
     });
 
     if initial_show {
-        show(&window, &history)?;
+        show(&window, &history, &tray_visibility)?;
     }
-    let dispatch = connect_commands(&window, history, pending);
+    let dispatch = connect_commands(&window, history, pending, tray_visibility);
     let ipc_dispatch = dispatch.clone();
     server.start(move |command, reply| ipc_dispatch(command, Some(reply)))?;
-    let _tray = tray::start(move |command| dispatch(command, None));
+    tray::start(
+        window.window().is_visible(),
+        visibility_changes,
+        move |command| {
+            dispatch(command, None);
+        },
+    );
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
@@ -169,6 +180,7 @@ fn connect_commands(
     window: &ClipboardWindow,
     history: Rc<RefCell<History>>,
     pending: Rc<Cell<Option<u64>>>,
+    tray_visibility: Sender<bool>,
 ) -> impl Fn(Command, Option<Reply>) + Clone + Send + 'static {
     let window_weak = window.as_weak();
     let (commands, receiver) = mpsc::channel::<(Command, Option<Reply>)>();
@@ -178,9 +190,11 @@ fn connect_commands(
         };
         for (command, reply) in receiver.try_iter() {
             let result = match command {
-                Command::Toggle if window.window().is_visible() => hide(&window, &pending),
-                Command::Show | Command::Toggle => show(&window, &history),
-                Command::Hide => hide(&window, &pending),
+                Command::Toggle if window.window().is_visible() => {
+                    hide(&window, &pending, &tray_visibility)
+                }
+                Command::Show | Command::Toggle => show(&window, &history, &tray_visibility),
+                Command::Hide => hide(&window, &pending, &tray_visibility),
                 Command::Daemon => Ok(()),
                 Command::Quit => {
                     let success = slint::quit_event_loop().is_ok();
@@ -206,7 +220,11 @@ fn connect_commands(
     }
 }
 
-fn show(window: &ClipboardWindow, history: &RefCell<History>) -> Result<(), PlatformError> {
+fn show(
+    window: &ClipboardWindow,
+    history: &RefCell<History>,
+    tray_visibility: &Sender<bool>,
+) -> Result<(), PlatformError> {
     if !window.window().is_visible() {
         history.borrow_mut().clear_selection();
         window.set_selected_index(-1);
@@ -217,13 +235,20 @@ fn show(window: &ClipboardWindow, history: &RefCell<History>) -> Result<(), Plat
         ));
         window.invoke_reset_view();
         window.show()?;
+        let _ = tray_visibility.send(true);
     }
     Ok(())
 }
 
-fn hide(window: &ClipboardWindow, pending: &Cell<Option<u64>>) -> Result<(), PlatformError> {
+fn hide(
+    window: &ClipboardWindow,
+    pending: &Cell<Option<u64>>,
+    tray_visibility: &Sender<bool>,
+) -> Result<(), PlatformError> {
     pending.set(None);
-    window.hide()
+    window.hide()?;
+    let _ = tray_visibility.send(false);
+    Ok(())
 }
 
 fn show_window_error(window: &ClipboardWindow, error: &PlatformError) {

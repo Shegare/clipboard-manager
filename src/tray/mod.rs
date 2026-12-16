@@ -1,4 +1,4 @@
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::Receiver;
 use std::thread;
 
 use ksni::blocking::TrayMethods;
@@ -7,31 +7,43 @@ use ksni::{MenuItem, ToolTip, Tray};
 
 use crate::ipc::Command;
 
-pub fn start(dispatch: impl Fn(Command) + Send + 'static) -> Option<Sender<()>> {
-    let (lifetime, stopped) = mpsc::channel();
-    let worker = thread::Builder::new()
+pub fn start(
+    window_visible: bool,
+    visibility_changes: Receiver<bool>,
+    dispatch: impl Fn(Command) + Send + 'static,
+) {
+    if let Err(error) = thread::Builder::new()
         .name("clipboard-tray".into())
         .spawn(move || {
-            let tray = ClipboardTray { dispatch };
-            match tray.assume_sni_available(true).spawn() {
-                Ok(handle) => {
-                    let _ = stopped.recv();
-                    handle.shutdown().wait();
+            let tray = ClipboardTray {
+                dispatch,
+                window_visible,
+            };
+            let handle = match tray.assume_sni_available(true).spawn() {
+                Ok(handle) => handle,
+                Err(error) => {
+                    eprintln!("clipboard-manager: Failed to register tray icon: {error}");
+                    return;
                 }
-                Err(error) => eprintln!("clipboard-manager: Failed to register tray icon: {error}"),
+            };
+            for visible in visibility_changes {
+                if handle
+                    .update(|tray| tray.window_visible = visible)
+                    .is_none()
+                {
+                    return;
+                }
             }
-        });
-    match worker {
-        Ok(_) => Some(lifetime),
-        Err(error) => {
-            eprintln!("clipboard-manager: Failed to start tray worker: {error}");
-            None
-        }
+            handle.shutdown().wait();
+        })
+    {
+        eprintln!("clipboard-manager: Failed to start tray worker: {error}");
     }
 }
 
 struct ClipboardTray<F> {
     dispatch: F,
+    window_visible: bool,
 }
 
 impl<F: Fn(Command) + Send + 'static> Tray for ClipboardTray<F> {
@@ -59,10 +71,15 @@ impl<F: Fn(Command) + Send + 'static> Tray for ClipboardTray<F> {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        let visibility_label = if self.window_visible {
+            "Скрыть"
+        } else {
+            "Показать"
+        };
         vec![
             StandardItem {
-                label: "Открыть".into(),
-                activate: Box::new(|tray: &mut Self| (tray.dispatch)(Command::Show)),
+                label: visibility_label.into(),
+                activate: Box::new(|tray: &mut Self| (tray.dispatch)(Command::Toggle)),
                 ..Default::default()
             }
             .into(),
@@ -78,6 +95,8 @@ impl<F: Fn(Command) + Send + 'static> Tray for ClipboardTray<F> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
 
     #[test]
@@ -85,21 +104,31 @@ mod tests {
         let (commands, received) = mpsc::channel();
         let mut tray = ClipboardTray {
             dispatch: move |command| commands.send(command).unwrap(),
+            window_visible: false,
         };
 
         tray.activate(0, 0);
-        let mut menu = tray.menu().into_iter();
-        for label in ["Открыть", "Выход"] {
-            let Some(MenuItem::Standard(item)) = menu.next() else {
-                panic!("Missing tray menu item: {label}");
-            };
-            assert_eq!(item.label, label);
-            (item.activate)(&mut tray);
+        for (visible, visibility_label) in [(false, "Показать"), (true, "Скрыть")] {
+            tray.window_visible = visible;
+            let mut menu = tray.menu().into_iter();
+            for label in [visibility_label, "Выход"] {
+                let Some(MenuItem::Standard(item)) = menu.next() else {
+                    panic!("Missing tray menu item: {label}");
+                };
+                assert_eq!(item.label, label);
+                (item.activate)(&mut tray);
+            }
+            assert!(menu.next().is_none());
         }
-        assert!(menu.next().is_none());
         assert_eq!(
             received.try_iter().collect::<Vec<_>>(),
-            [Command::Show, Command::Show, Command::Quit]
+            [
+                Command::Show,
+                Command::Toggle,
+                Command::Quit,
+                Command::Toggle,
+                Command::Quit
+            ]
         );
     }
 }
