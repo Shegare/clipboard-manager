@@ -69,8 +69,16 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                 Event::History(storage::Event::Changed(change)) => {
                     let mut history = event_history.borrow_mut();
                     let today = Local::now().date_naive();
-                    for id in change.removed {
+                    for id in change.pruned {
                         if let Some(index) = history.remove(id) {
+                            rows.remove(index);
+                        }
+                    }
+                    let mut selected_deleted = false;
+                    if let Some(id) = change.deleted {
+                        selected_deleted =
+                            history.selection().is_some_and(|(_, entry)| entry.id == id);
+                        if let Some(index) = history.delete(id) {
                             rows.remove(index);
                         }
                     }
@@ -86,7 +94,14 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     }
                     history.set_recent(change.recent_id);
                     show_recent(&window, &history, today);
-                    sync_selection(&window, &history);
+                    if selected_deleted {
+                        show_selection(&window, &history);
+                        if history.selection().is_some() {
+                            window.invoke_reveal_selection();
+                        }
+                    } else {
+                        sync_selection(&window, &history);
+                    }
                 }
                 Event::History(storage::Event::Unavailable) => {
                     window.set_error_message("Не удалось сохранить или загрузить историю".into());

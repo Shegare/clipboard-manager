@@ -58,6 +58,24 @@ impl History {
         Some(index)
     }
 
+    pub fn delete(&mut self, id: i64) -> Option<usize> {
+        let selection = self
+            .selection()
+            .filter(|(_, entry)| entry.id == id)
+            .map(|(selection, _)| selection);
+        let index = self.remove(id)?;
+        match selection {
+            Some(Selection::Recent) => self.select(0),
+            Some(Selection::Row(_)) => {
+                if let Some(last) = self.entries.len().checked_sub(1) {
+                    self.select(index.min(last));
+                }
+            }
+            None => {}
+        }
+        Some(index)
+    }
+
     pub fn set_recent(&mut self, recent_id: Option<i64>) {
         if self.selected == Some(Selection::Recent) && self.recent_id != recent_id {
             self.selected = self
@@ -145,6 +163,42 @@ mod tests {
         assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
         assert_eq!(history.remove(1), Some(1));
         assert!(history.selection().is_none());
+    }
+
+    #[test]
+    fn deleting_selected_row_prefers_the_next_row_then_the_previous() {
+        let mut history = History::default();
+        history.replace(vec![entry(3, "C"), entry(2, "B"), entry(1, "A")], Some(3));
+        history.select(1);
+
+        assert_eq!(history.delete(2), Some(1));
+        assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
+        assert_eq!(history.delete(1), Some(1));
+        assert_eq!(selection(&history), Some((Selection::Row(0), 3)));
+        assert_eq!(history.delete(3), Some(0));
+        assert!(history.selection().is_none());
+        assert!(history.recent().is_none());
+    }
+
+    #[test]
+    fn deleting_recent_moves_to_the_first_remaining_history_row() {
+        let mut history = History::default();
+        history.replace(vec![entry(3, "C"), entry(2, "B"), entry(1, "A")], Some(1));
+        history.select_recent();
+
+        assert_eq!(history.delete(1), Some(2));
+        assert_eq!(selection(&history), Some((Selection::Row(0), 3)));
+        assert!(history.recent().is_none());
+    }
+
+    #[test]
+    fn deleting_a_row_after_selection_changed_keeps_the_new_selection() {
+        let mut history = History::default();
+        history.replace(vec![entry(3, "C"), entry(2, "B"), entry(1, "A")], None);
+        history.select(2);
+
+        assert_eq!(history.delete(3), Some(0));
+        assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
     }
 
     #[test]

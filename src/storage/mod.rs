@@ -56,7 +56,8 @@ pub struct Snapshot {
 
 pub struct Change {
     pub added: Option<Entry>,
-    pub removed: Vec<i64>,
+    pub pruned: Vec<i64>,
+    pub deleted: Option<i64>,
     pub copied: Option<(i64, i64)>,
     pub recent_id: Option<i64>,
 }
@@ -156,11 +157,16 @@ fn run(requests: Receiver<Request>, notify: &impl Fn(Event)) -> StorageResult<()
 
         // A second Wayland session may write to the same database.
         let current_version = store.data_version()?;
-        if current_version != version {
+        let reload = current_version != version;
+        // The UI needs the explicit deletion to move selection before replacing its snapshot.
+        if let Some(change) = change
+            && (!reload || change.deleted.is_some())
+        {
+            notify(Event::Changed(change));
+        }
+        if reload {
             notify(Event::Loaded(store.load()?));
             version = current_version;
-        } else if let Some(change) = change {
-            notify(Event::Changed(change));
         }
     }
 }
@@ -300,7 +306,8 @@ impl Store {
             let recent_id = added.as_ref().map(|entry| entry.id);
             Ok(Some(Change {
                 added,
-                removed,
+                pruned: removed,
+                deleted: None,
                 copied: None,
                 recent_id,
             }))
@@ -321,7 +328,8 @@ impl Store {
             }
             Ok(Some(Change {
                 added: None,
-                removed: vec![entry_id],
+                pruned: Vec::new(),
+                deleted: Some(entry_id),
                 copied: None,
                 recent_id: recent_id(db)?,
             }))
@@ -354,7 +362,8 @@ fn record_copy(db: &mut SqliteConnection, entry_id: i64, time: i64) -> QueryResu
     set_recent(db, entry_id)?;
     Ok(Some(Change {
         added: None,
-        removed: Vec::new(),
+        pruned: Vec::new(),
+        deleted: None,
         copied: Some((entry_id, time)),
         recent_id: Some(entry_id),
     }))
@@ -529,10 +538,10 @@ mod tests {
         let b = record("b", 20).unwrap().added.unwrap();
         let c = record("c", 30).unwrap().added.unwrap();
         let d = record("d", 50).unwrap();
-        assert_eq!(d.removed, [a.id]);
+        assert_eq!(d.pruned, [a.id]);
         let d = d.added.unwrap();
         let e = record("ёж!", 60).unwrap();
-        assert_eq!(e.removed, [b.id, c.id]);
+        assert_eq!(e.pruned, [b.id, c.id]);
         let e = e.added.unwrap();
         assert!(e.id > d.id);
         assert!(record("too big", 70).is_none());
@@ -600,7 +609,7 @@ mod tests {
         let mut store = Store::open(&path, LIMITS).unwrap();
         assert_eq!(store.load().unwrap().recent_id, Some(ids[2]));
         let deleted = store.delete(ids[2]).unwrap().unwrap();
-        assert_eq!(deleted.removed, [ids[2]]);
+        assert_eq!(deleted.deleted, Some(ids[2]));
         assert_eq!(deleted.recent_id, None);
         assert!(store.touch(ids[2], 45).unwrap().is_none());
         drop(store);
