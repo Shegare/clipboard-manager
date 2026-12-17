@@ -75,19 +75,26 @@ impl Preview {
         window.set_preview_status(SharedString::default());
         window.invoke_reset_preview();
 
-        if let Some(entry) = entry {
-            window.set_preview_status("Загрузка…".into());
-            if self
-                .requests
-                .send(Request {
-                    generation,
-                    text: entry.text.clone(),
-                })
-                .is_err()
-            {
-                eprintln!("clipboard-manager: Preview worker is unavailable.");
-                window.set_preview_status("Не удалось загрузить предпросмотр".into());
-            }
+        let Some(entry) = entry else {
+            return;
+        };
+        if entry.text.len() <= BLOCK_BYTES {
+            let block = SharedString::from(entry.text.as_ref());
+            window.set_preview_blocks(Rc::new(VecModel::from(vec![block])).into());
+            return;
+        }
+
+        window.set_preview_status("Загрузка…".into());
+        if self
+            .requests
+            .send(Request {
+                generation,
+                text: entry.text.clone(),
+            })
+            .is_err()
+        {
+            eprintln!("clipboard-manager: Preview worker is unavailable.");
+            window.set_preview_status("Не удалось загрузить предпросмотр".into());
         }
     }
 
