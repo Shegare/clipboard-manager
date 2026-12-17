@@ -1,4 +1,4 @@
-import { ListView, ScrollView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 component Caption inherits Text {
@@ -185,7 +185,14 @@ export component ClipboardWindow inherits Window {
     in property <bool> has-query;
     private property <bool> pinned-only;
     private property <bool> has-picture: root.preview-image.width > 0;
-    private property <bool> actual-size;
+    // Zero lets the image size follow the viewport in «Вписать» mode.
+    private property <float> image-scale;
+    private property <length> image-x;
+    private property <length> image-y;
+    private property <float> fit-scale: root.has-picture ? min(
+        image-stage.width / (root.preview-image.width * 1phx),
+        image-stage.height / (root.preview-image.height * 1phx)) : 0;
+    private property <float> visible-image-scale: root.image-scale == 0 ? root.fit-scale : root.image-scale;
     private property <HistoryThumbnail> empty-thumbnail;
     private property <bool> confirming-deletion;
     private property <string> delete-summary;
@@ -311,13 +318,33 @@ export component ClipboardWindow inherits Window {
 
     public function reset-preview() {
         preview.content-y = 0px;
-        root.set-image-scale(false);
+        root.set-image-scale(0);
     }
 
-    function set-image-scale(actual: bool) {
-        root.actual-size = actual;
-        image-scroll.content-x = 0px;
-        image-scroll.content-y = 0px;
+    function set-image-scale(scale: float) {
+        root.image-scale = scale;
+        root.position-image(0px, 0px);
+    }
+
+    function position-image(x: length, y: length) {
+        root.image-x = clamp(x, min(0px, image-stage.width - picture.width), 0px);
+        root.image-y = clamp(y, min(0px, image-stage.height - picture.height), 0px);
+    }
+
+    function zoom-image(delta: length, x: length, y: length) {
+        let current = root.visible-image-scale;
+        if (delta == 0px || current <= 0) {
+            return;
+        }
+        let steps = clamp(delta / 40px, -3, 3);
+        let next = clamp(current * pow(1.2, steps), min(root.fit-scale, 1) / 4, max(root.fit-scale, 1) * 8);
+        if (next != current) {
+            let image-x = clamp((x - picture.x) / picture.width, 0, 1);
+            let image-y = clamp((y - picture.y) / picture.height, 0, 1);
+            root.image-scale = next;
+            root.position-image(x - picture.center-x - image-x * picture.width,
+                y - picture.center-y - image-y * picture.height);
+        }
     }
 
     public function reveal-selection() {
@@ -602,17 +629,17 @@ export component ClipboardWindow inherits Window {
                                 ActionButton {
                                     width: 70px;
                                     label: "Вписать";
-                                    active: !root.actual-size;
+                                    active: root.image-scale == 0;
                                     accessible-checkable: true;
                                     accessible-checked: self.active;
-                                    clicked => { root.set-image-scale(false); }
+                                    clicked => { root.set-image-scale(0); }
                                 }
                                 ActionButton {
                                     label: "100%";
-                                    active: root.actual-size;
+                                    active: root.image-scale == 1;
                                     accessible-checkable: true;
                                     accessible-checked: self.active;
-                                    clicked => { root.set-image-scale(true); }
+                                    clicked => { root.set-image-scale(1); }
                                 }
                             }
                         }
@@ -634,28 +661,52 @@ export component ClipboardWindow inherits Window {
                                     }
                                 }
                             }
-                            Rectangle {
+                            image-stage := Rectangle {
                                 visible: root.has-picture;
                                 background: Theme.image-background;
                                 border-radius: Theme.icon-corner;
                                 clip: true;
 
-                                image-scroll := ScrollView {
-                                    horizontal-scrollbar-policy: root.actual-size ? as-needed : always-off;
-                                    vertical-scrollbar-policy: root.actual-size ? as-needed : always-off;
-                                    mouse-drag-pan-enabled: root.actual-size;
-                                    content-width: max(self.visible-width, picture.width);
-                                    content-height: max(self.visible-height, picture.height);
+                                changed width => { root.position-image(root.image-x, root.image-y); }
+                                changed height => { root.position-image(root.image-x, root.image-y); }
 
-                                    picture := Image {
-                                        // At 100%, source pixels map to physical output pixels.
-                                        width: root.actual-size ? root.preview-image.width * 1phx : image-scroll.visible-width;
-                                        height: root.actual-size ? root.preview-image.height * 1phx : image-scroll.visible-height;
-                                        x: max(0px, (image-scroll.visible-width - self.width) / 2);
-                                        y: max(0px, (image-scroll.visible-height - self.height) / 2);
-                                        source: root.preview-image;
-                                        image-fit: contain;
-                                        accessible-label: "Предпросмотр изображения";
+                                picture := Image {
+                                    // At 100%, source pixels map to physical output pixels.
+                                    width: root.preview-image.width * 1phx * root.visible-image-scale;
+                                    height: root.preview-image.height * 1phx * root.visible-image-scale;
+                                    private property <length> center-x: max(0px, (parent.width - self.width) / 2);
+                                    private property <length> center-y: max(0px, (parent.height - self.height) / 2);
+                                    x: self.center-x + root.image-x;
+                                    y: self.center-y + root.image-y;
+                                    source: root.preview-image;
+                                    image-fit: contain;
+                                    accessible-label: "Предпросмотр изображения";
+                                }
+
+                                TouchArea {
+                                    private property <length> last-x;
+                                    private property <length> last-y;
+                                    private property <bool> can-pan: picture.width > self.width || picture.height > self.height;
+                                    mouse-cursor: self.can-pan
+                                        ? (self.pressed ? MouseCursor.grabbing : MouseCursor.grab)
+                                        : MouseCursor.default;
+                                    pointer-event(event) => {
+                                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                            self.last-x = self.mouse-x;
+                                            self.last-y = self.mouse-y;
+                                        }
+                                    }
+                                    moved => {
+                                        if (self.pressed && self.can-pan) {
+                                            root.position-image(root.image-x + self.mouse-x - self.last-x,
+                                                root.image-y + self.mouse-y - self.last-y);
+                                        }
+                                        self.last-x = self.mouse-x;
+                                        self.last-y = self.mouse-y;
+                                    }
+                                    scroll-event(event) => {
+                                        root.zoom-image(event.delta-y, self.mouse-x, self.mouse-y);
+                                        return accept;
                                     }
                                 }
                             }
