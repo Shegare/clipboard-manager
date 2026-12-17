@@ -44,8 +44,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             let today = Local::now().date_naive();
             date_rows.set_vec(
                 history
-                    .entries()
-                    .iter()
+                    .visible_entries()
                     .map(|entry| row_item(entry, today))
                     .collect::<Vec<_>>(),
             );
@@ -103,9 +102,10 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                             rows.remove(index);
                         }
                     }
-                    if let Some(entry) = change.added {
-                        rows.insert(0, row_item(&entry, today));
-                        history.prepend(entry);
+                    if let Some(entry) = change.added
+                        && let Some(entry) = history.prepend(entry)
+                    {
+                        rows.insert(0, row_item(entry, today));
                         window.invoke_on_prepend();
                     }
                     if let Some((id, time)) = change.copied
@@ -149,6 +149,43 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         }
     });
 
+    let search_window = window.as_weak();
+    let search_history = history.clone();
+    let search_preview = preview.clone();
+    window.on_search_changed(move |query| {
+        let Some(window) = search_window.upgrade() else {
+            return;
+        };
+        let changed = search_history.borrow_mut().filter(query.as_str());
+        if changed {
+            let history = search_history.borrow();
+            window.set_is_filtered(history.is_filtered());
+            window.invoke_refresh_dates();
+            show_selection(&window, &history, &search_preview);
+            if matches!(history.selection(), Some((Selection::Row(_), _))) {
+                window.invoke_reveal_selection();
+            } else {
+                window.invoke_reset_history_scroll();
+            }
+        }
+    });
+
+    let type_window = window.as_weak();
+    window.on_type_into_search(move |text| {
+        if text.is_empty()
+            || text.chars().any(|character| {
+                character.is_control() || ('\u{f700}'..='\u{f7ff}').contains(&character)
+            })
+        {
+            return false;
+        }
+        if let Some(window) = type_window.upgrade() {
+            window.invoke_append_to_search(text);
+            return true;
+        }
+        false
+    });
+
     let notify_history = notify.clone();
     let storage = storage::Worker::start(move |event| notify_history(Event::History(event)));
     if let Err(error) = &storage {
@@ -189,6 +226,31 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         window.set_error_message("Не удалось запустить наблюдение за буфером обмена".into());
     }
 
+    let query_clipboard = clipboard.as_ref().ok().cloned();
+    let query_window = window.as_weak();
+    window.on_copy_query_selection(move |query, anchor, focus| {
+        let start = anchor.min(focus) as usize;
+        let end = anchor.max(focus) as usize;
+        if start != end
+            && let Some(text) = query.get(start..end)
+            && let Some(window) = query_window.upgrade()
+        {
+            let request = CopyRequest {
+                entry_id: None,
+                text: text.into(),
+                hide_request: None,
+            };
+            if query_clipboard
+                .as_ref()
+                .is_some_and(|sender| sender.send(request).is_ok())
+            {
+                window.set_error_message(SharedString::default());
+            } else {
+                show_copy_error(&window);
+            }
+        }
+    });
+
     let copy_window = window.as_weak();
     let copy_history = history.clone();
     let copy_pending = pending.clone();
@@ -207,7 +269,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                 id
             });
             let request = CopyRequest {
-                entry_id: entry.id,
+                entry_id: Some(entry.id),
                 text: entry.text.clone(),
                 hide_request,
             };
@@ -218,8 +280,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                 copy_pending.set(hide_request);
                 window.set_error_message(SharedString::default());
             } else {
-                eprintln!("clipboard-manager: Clipboard service is unavailable for copying.");
-                window.set_error_message("Не удалось скопировать текст в буфер обмена".into());
+                show_copy_error(&window);
             }
         }
     });
@@ -379,6 +440,7 @@ fn show(
 ) -> Result<(), PlatformError> {
     if !window.window().is_visible() {
         history.borrow_mut().clear_selection();
+        window.invoke_clear_search();
         window.set_selected_index(-1);
         window.set_recent_selected(false);
         preview.select(window, None);
@@ -410,6 +472,11 @@ fn hide(
 fn show_window_error(window: &ClipboardWindow, error: &PlatformError) {
     eprintln!("clipboard-manager: Window operation failed: {error}");
     window.set_error_message("Не удалось изменить состояние окна".into());
+}
+
+fn show_copy_error(window: &ClipboardWindow) {
+    eprintln!("clipboard-manager: Clipboard service is unavailable for copying.");
+    window.set_error_message("Не удалось скопировать текст в буфер обмена".into());
 }
 
 fn show_selection(window: &ClipboardWindow, history: &History, preview: &Preview) {

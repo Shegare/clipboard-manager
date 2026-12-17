@@ -53,7 +53,7 @@ pub enum Failure {
 }
 
 pub struct CopyRequest {
-    pub entry_id: i64,
+    pub entry_id: Option<i64>,
     pub text: Arc<str>,
     pub hide_request: Option<u64>,
 }
@@ -110,13 +110,15 @@ fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), 
     handle.insert_source(commands, move |command, (), state| match command {
         channel::Event::Msg(copy) => {
             state.publish(copy.text);
-            display.sync(
-                &state.queue_handle,
-                WaylandSync::Copied {
-                    entry_id: copy.entry_id,
-                    hide_request: copy.hide_request,
-                },
-            );
+            if let Some(entry_id) = copy.entry_id {
+                display.sync(
+                    &state.queue_handle,
+                    WaylandSync::Copied {
+                        entry_id,
+                        hide_request: copy.hide_request,
+                    },
+                );
+            }
         }
         channel::Event::Closed => state.stopped = true,
     })?;

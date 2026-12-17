@@ -78,6 +78,7 @@ export component ClipboardWindow inherits Window {
     in property <[string]> preview-blocks;
     in property <string> preview-status;
     in property <string> error-message;
+    in property <bool> is-filtered;
     callback activate(int);
     callback navigate(int);
     out property <int> initial-width: 720;
@@ -89,10 +90,49 @@ export component ClipboardWindow inherits Window {
     callback dismiss();
     callback receive-events();
     callback receive-commands();
+    callback search-changed(string);
+    callback type-into-search(string) -> bool;
+    callback copy-query-selection(string, int, int);
 
     public function reset-view() {
+        root.reset-history-scroll();
+        search.focus();
+    }
+
+    public function reset-history-scroll() {
         history.content-y = 0px;
-        keyboard.focus();
+    }
+
+    public function clear-search() {
+        search.text = "";
+        root.search-changed("");
+    }
+
+    public function append-to-search(text: string) {
+        search.focus();
+        search.text += text;
+        search.select-all();
+        search.clear-selection();
+        root.search-changed(search.text);
+    }
+
+    pure function navigation-direction(event: KeyEvent) -> int {
+        if (event.text == Key.UpArrow
+            || (event.modifiers.control
+                && (event.text == "k" || event.text == "K" || event.text == "л" || event.text == "Л"))) {
+            return -1;
+        }
+        if (event.text == Key.DownArrow
+            || (event.modifiers.control
+                && (event.text == "j" || event.text == "J" || event.text == "о" || event.text == "О"))) {
+            return 1;
+        }
+        return 0;
+    }
+
+    pure function is-copy-shortcut(event: KeyEvent) -> bool {
+        return event.modifiers.control
+            && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С");
     }
 
     public function reset-preview() {
@@ -117,7 +157,7 @@ export component ClipboardWindow inherits Window {
     min-height: 310px;
     background: transparent;
     default-font-size: Theme.label-size;
-    forward-focus: keyboard;
+    forward-focus: search;
 
     Rectangle {
         background: Theme.background;
@@ -132,6 +172,83 @@ export component ClipboardWindow inherits Window {
             height: parent.height;
             padding: Theme.panel-padding;
             spacing: 10px;
+
+            Rectangle {
+                height: 36px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-radius: Theme.row-corner;
+                border-color: search.has-focus ? Theme.accent : Theme.border;
+
+                Rectangle {
+                    x: 11px;
+                    width: parent.width - 22px;
+                    height: parent.height;
+                    clip: true;
+
+                    Text {
+                        x: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Поиск по истории";
+                        color: Theme.muted;
+                        visible: search.text == "" && search.preedit-text == "";
+                        vertical-alignment: center;
+                    }
+
+                    search := TextInput {
+                        property <length> scroll-x;
+                        x: min(0px, max(parent.width - self.width, self.scroll-x));
+                        width: max(parent.width, self.preferred-width + self.text-cursor-width);
+                        height: parent.height;
+                        single-line: true;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                        selection-background-color: Theme.selected;
+                        selection-foreground-color: Theme.text;
+                        accessible-label: "Поиск по истории";
+                        cursor-position-changed(position) => {
+                            if (position.x + self.x < 0px) {
+                                self.scroll-x = -position.x;
+                            } else if (position.x + self.x + self.text-cursor-width > parent.width) {
+                                self.scroll-x = parent.width - position.x - self.text-cursor-width;
+                            }
+                        }
+                        edited => { root.search-changed(self.text); }
+                        key-pressed(event) => {
+                            if (event.text == Key.Escape) {
+                                root.dismiss();
+                                return accept;
+                            }
+                            if (root.navigation-direction(event) != 0) {
+                                keyboard.focus();
+                                root.navigate(root.navigation-direction(event));
+                                return accept;
+                            }
+                            if (root.is-copy-shortcut(event)) {
+                                if (!event.repeat) {
+                                    root.copy-query-selection(
+                                        self.text, self.anchor-position-byte-offset, self.cursor-position-byte-offset);
+                                }
+                                return accept;
+                            }
+                            if (event.modifiers.control && (event.text == "ф" || event.text == "Ф")) {
+                                self.select-all();
+                                return accept;
+                            }
+                            if (event.modifiers.control && (event.text == "м" || event.text == "М")) {
+                                self.paste();
+                                return accept;
+                            }
+                            if (event.modifiers.control && (event.text == "ч" || event.text == "Ч")) {
+                                self.cut();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                }
+            }
 
             HorizontalLayout {
                 spacing: Theme.panel-gap;
@@ -160,7 +277,7 @@ export component ClipboardWindow inherits Window {
                     Rectangle {
                         vertical-stretch: 1;
                         if root.entries.length == 0: Text {
-                            text: "История пуста";
+                            text: root.is-filtered ? "Ничего не найдено" : "История пуста";
                             color: Theme.muted;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -231,18 +348,14 @@ export component ClipboardWindow inherits Window {
     }
 
     keyboard := FocusScope {
-        init => { self.focus(); }
         key-pressed(event) => {
-            if (event.text == Key.UpArrow
-                || (event.modifiers.control
-                    && (event.text == "k" || event.text == "K" || event.text == "л" || event.text == "Л"))) {
-                root.navigate(-1);
+            if (root.navigation-direction(event) != 0) {
+                root.navigate(root.navigation-direction(event));
                 return accept;
             }
-            if (event.text == Key.DownArrow
-                || (event.modifiers.control
-                    && (event.text == "j" || event.text == "J" || event.text == "о" || event.text == "О"))) {
-                root.navigate(1);
+            if (event.modifiers.control
+                && (event.text == "f" || event.text == "F" || event.text == "а" || event.text == "А")) {
+                search.focus();
                 return accept;
             }
             if (event.text == Key.Escape) {
@@ -261,11 +374,14 @@ export component ClipboardWindow inherits Window {
                 }
                 return accept;
             }
-            if (event.modifiers.control
-                && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С")) {
+            if (root.is-copy-shortcut(event)) {
                 if (!event.repeat) {
                     root.copy-selection(false);
                 }
+                return accept;
+            }
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && root.type-into-search(event.text)) {
                 return accept;
             }
             return reject;

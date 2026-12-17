@@ -15,47 +15,78 @@ pub enum Selection {
 #[derive(Default)]
 pub struct History {
     entries: Vec<Entry>,
+    visible: Vec<usize>,
+    query: String,
     recent_id: Option<i64>,
     selected: Option<Selection>,
 }
 
 impl History {
     pub fn replace(&mut self, entries: Vec<Entry>, recent_id: Option<i64>) {
-        let selection = self
-            .selection()
-            .map(|(selection, entry)| (selection, entry.id));
+        let selection = self.selection_id();
         self.entries = entries;
         self.recent_id = recent_id;
-        self.selected = selection.and_then(|(selection, id)| {
-            if selection == Selection::Recent && recent_id == Some(id) {
-                Some(Selection::Recent)
-            } else {
-                self.index_of(id).map(Selection::Row)
-            }
-        });
+        self.update_visible(selection);
     }
 
-    pub fn prepend(&mut self, entry: Entry) {
+    pub fn filter(&mut self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        if self.query == query {
+            return false;
+        }
+        let selection = self.selection_id();
+        self.query = query;
+        self.update_visible(selection);
+        true
+    }
+
+    pub fn is_filtered(&self) -> bool {
+        !self.query.is_empty()
+    }
+
+    fn update_visible(&mut self, selection: Option<(Selection, i64)>) {
+        self.visible = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| matches_query(&entry.text, &self.query).then_some(index))
+            .collect();
+        self.restore_selection(selection);
+    }
+
+    pub fn prepend(&mut self, entry: Entry) -> Option<&Entry> {
         self.entries.insert(0, entry);
+        for index in &mut self.visible {
+            *index += 1;
+        }
+        if !matches_query(&self.entries[0].text, &self.query) {
+            return None;
+        }
+        self.visible.insert(0, 0);
         if let Some(Selection::Row(index)) = self.selected {
             self.selected = Some(Selection::Row(index + 1));
         }
+        self.entries.first()
     }
 
     pub fn remove(&mut self, id: i64) -> Option<usize> {
+        let selection = self.selection_id();
         let index = self.index_of(id)?;
-        self.entries.remove(index);
-        self.selected = match self.selected {
-            Some(Selection::Row(selected)) if selected == index => None,
-            Some(Selection::Row(selected)) if selected > index => {
-                Some(Selection::Row(selected - 1))
-            }
-            selection => selection,
-        };
-        if self.recent_id == Some(id) {
-            self.set_recent(None);
+        let visible_index = self.visible.binary_search(&index).ok();
+        if let Some(visible_index) = visible_index {
+            self.visible.remove(visible_index);
         }
-        Some(index)
+        for visible in &mut self.visible {
+            if *visible > index {
+                *visible -= 1;
+            }
+        }
+        self.entries.remove(index);
+        if self.recent_id == Some(id) {
+            self.recent_id = None;
+        }
+        self.restore_selection(selection);
+        visible_index
     }
 
     pub fn delete(&mut self, id: i64) -> Option<usize> {
@@ -63,27 +94,25 @@ impl History {
             .selection()
             .filter(|(_, entry)| entry.id == id)
             .map(|(selection, _)| selection);
-        let index = self.remove(id)?;
+        let index = self.remove(id);
         match selection {
             Some(Selection::Recent) => self.select(0),
-            Some(Selection::Row(_)) => {
-                if let Some(last) = self.entries.len().checked_sub(1) {
+            Some(Selection::Row(index)) => {
+                if let Some(last) = self.visible.len().checked_sub(1) {
                     self.select(index.min(last));
                 }
             }
             None => {}
         }
-        Some(index)
+        index
     }
 
     pub fn set_recent(&mut self, recent_id: Option<i64>) {
-        if self.selected == Some(Selection::Recent) && self.recent_id != recent_id {
-            self.selected = self
-                .recent_id
-                .and_then(|id| self.index_of(id))
-                .map(Selection::Row);
+        if self.recent_id != recent_id {
+            let selection = self.selection_id();
+            self.recent_id = recent_id;
+            self.restore_selection(selection);
         }
-        self.recent_id = recent_id;
     }
 
     pub fn recent(&self) -> Option<&Entry> {
@@ -95,19 +124,35 @@ impl History {
     pub fn update_copy_time(&mut self, id: i64, copied_at: i64) -> Option<(usize, &Entry)> {
         let index = self.index_of(id)?;
         self.entries[index].copied_at = copied_at;
-        Some((index, &self.entries[index]))
+        let visible = self.visible.binary_search(&index).ok()?;
+        Some((visible, &self.entries[index]))
     }
 
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
+    pub fn visible_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.visible.iter().map(|&index| &self.entries[index])
     }
 
     fn index_of(&self, id: i64) -> Option<usize> {
         self.entries.iter().position(|entry| entry.id == id)
     }
 
+    fn selection_id(&self) -> Option<(Selection, i64)> {
+        self.selection()
+            .map(|(selection, entry)| (selection, entry.id))
+    }
+
+    fn restore_selection(&mut self, selection: Option<(Selection, i64)>) {
+        self.selected = selection.and_then(|(selection, id)| {
+            let index = self.index_of(id)?;
+            if selection == Selection::Recent && self.recent_id == Some(id) {
+                return Some(Selection::Recent);
+            }
+            self.visible.binary_search(&index).ok().map(Selection::Row)
+        });
+    }
+
     pub fn select(&mut self, index: usize) {
-        if index < self.entries.len() {
+        if index < self.visible.len() {
             self.selected = Some(Selection::Row(index));
         }
     }
@@ -141,10 +186,14 @@ impl History {
         let selection = self.selected?;
         let entry = match selection {
             Selection::Recent => self.recent()?,
-            Selection::Row(index) => &self.entries[index],
+            Selection::Row(index) => &self.entries[self.visible[index]],
         };
         Some((selection, entry))
     }
+}
+
+fn matches_query(text: &str, query: &str) -> bool {
+    query.is_empty() || text.contains(query) || text.to_lowercase().contains(query)
 }
 
 #[cfg(test)]
@@ -246,6 +295,95 @@ mod tests {
         history.remove(2);
         assert!(history.recent().is_none());
         assert_eq!(selection(&history), Some((Selection::Row(0), 1)));
+    }
+
+    #[test]
+    fn filtering_finds_cyrillic_in_full_text_and_restores_order() {
+        let mut history = History::default();
+        let long = format!("{}\nПрИвЕт из конца записи", "строка ".repeat(120));
+        history.replace(
+            vec![
+                entry(3, &long),
+                entry(2, "Без совпадений"),
+                entry(1, "ПРИВЕТ!"),
+            ],
+            None,
+        );
+        history.select(2);
+
+        assert!(history.filter("  привет "));
+        assert_eq!(visible_ids(&history), [3, 1]);
+        assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
+        assert!(!history.filter("ПРИВЕТ"));
+        assert!(history.filter("из конца"));
+        assert_eq!(visible_ids(&history), [3]);
+        assert!(history.selection().is_none());
+        assert!(history.filter(""));
+        assert_eq!(visible_ids(&history), [3, 2, 1]);
+        assert!(history.selection().is_none());
+    }
+
+    #[test]
+    fn filtered_changes_use_visible_positions_and_keep_selected_entry() {
+        let mut history = History::default();
+        history.replace(
+            vec![
+                entry(4, "A new"),
+                entry(3, "B"),
+                entry(2, "A older"),
+                entry(1, "A oldest"),
+            ],
+            Some(3),
+        );
+        history.filter("a");
+        history.select(1);
+        assert_eq!(selection(&history), Some((Selection::Row(1), 2)));
+
+        assert!(history.prepend(entry(5, "C")).is_none());
+        assert!(history.prepend(entry(6, "A first")).is_some());
+        assert_eq!(visible_ids(&history), [6, 4, 2, 1]);
+        assert_eq!(selection(&history), Some((Selection::Row(2), 2)));
+        assert!(history.update_copy_time(5, 50).is_none());
+        assert_eq!(history.update_copy_time(2, 50).unwrap().0, 2);
+
+        assert_eq!(history.delete(2), Some(2));
+        assert_eq!(selection(&history), Some((Selection::Row(2), 1)));
+        assert!(history.remove(5).is_none());
+        assert_eq!(history.delete(1), Some(2));
+        assert_eq!(selection(&history), Some((Selection::Row(1), 4)));
+        history.filter("");
+        assert_eq!(visible_ids(&history), [6, 4, 3]);
+    }
+
+    #[test]
+    fn filtered_snapshot_conserves_selection_and_recent_stays_independent() {
+        let mut history = History::default();
+        history.replace(vec![entry(2, "hello"), entry(1, "recent")], Some(1));
+        history.filter("hello");
+        history.move_selection(-1);
+        assert_eq!(selection(&history), Some((Selection::Recent, 1)));
+        history.move_selection(1);
+        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
+
+        history.replace(
+            vec![
+                entry(3, "another hello"),
+                entry(2, "hello"),
+                entry(1, "recent"),
+            ],
+            Some(1),
+        );
+        assert_eq!(selection(&history), Some((Selection::Row(1), 2)));
+        history.move_selection(-1);
+        history.move_selection(-1);
+        assert_eq!(selection(&history), Some((Selection::Recent, 1)));
+        assert!(history.delete(1).is_none());
+        assert!(history.recent().is_none());
+        assert_eq!(selection(&history), Some((Selection::Row(0), 3)));
+    }
+
+    fn visible_ids(history: &History) -> Vec<i64> {
+        history.visible_entries().map(|entry| entry.id).collect()
     }
 
     fn entry(id: i64, text: &str) -> Entry {
