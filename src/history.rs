@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub struct Entry {
@@ -11,6 +12,40 @@ pub struct Entry {
 pub enum Selection {
     Recent,
     Row(usize),
+}
+
+pub struct Reorder {
+    ids: Vec<i64>,
+    toward_start: bool,
+}
+
+impl Reorder {
+    // Both storage and the in-memory model resolve the same IDs in their current order.
+    // If an affected entry disappeared or moved relative to the others, the move is stale.
+    pub fn slots<T>(&self, rows: impl IntoIterator<Item = (i64, T)>) -> Option<Vec<T>> {
+        let members: HashSet<_> = self.ids.iter().copied().collect();
+        let mut rows = rows.into_iter().filter(|(id, _)| members.contains(id));
+        self.ids
+            .iter()
+            .map(|&expected| {
+                rows.next()
+                    .filter(|(id, _)| *id == expected)
+                    .map(|(_, slot)| slot)
+            })
+            .collect()
+    }
+
+    pub fn rotate<T>(&self, slots: &mut [T]) {
+        if self.toward_start {
+            slots.rotate_left(1);
+        } else {
+            slots.rotate_right(1);
+        }
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.ids.iter().copied()
+    }
 }
 
 #[derive(Default)]
@@ -161,6 +196,52 @@ impl History {
 
     pub fn visible_entries(&self) -> impl Iterator<Item = &Entry> {
         self.visible.iter().map(|&index| &self.entries[index])
+    }
+
+    pub fn plan_reorder(&self, source: usize, gap: usize) -> Option<Reorder> {
+        if source >= self.visible.len() || gap > self.visible.len() {
+            return None;
+        }
+        let destination = gap - usize::from(gap > source);
+        if source == destination {
+            return None;
+        }
+        let range = source.min(destination)..=source.max(destination);
+        let ids = self.visible[range]
+            .iter()
+            .map(|&index| self.entries[index].id)
+            .collect();
+        Some(Reorder {
+            ids,
+            toward_start: destination < source,
+        })
+    }
+
+    pub fn apply_reorder(&mut self, reorder: &Reorder) -> bool {
+        let Some(mut slots) = reorder.slots(
+            self.entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (entry.id, index)),
+        ) else {
+            return false;
+        };
+        let selected = self.selection_id();
+        let shown: HashSet<_> = self.visible_entries().map(|entry| entry.id).collect();
+        if reorder.toward_start {
+            slots.reverse();
+        }
+        for pair in slots.windows(2) {
+            self.entries.swap(pair[0], pair[1]);
+        }
+        self.visible = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| shown.contains(&entry.id).then_some(index))
+            .collect();
+        self.restore_selection(selected);
+        true
     }
 
     fn index_of(&self, id: i64) -> Option<usize> {
@@ -446,6 +527,44 @@ mod tests {
         assert!(history.filter("привет", false));
         assert_eq!(visible_ids(&history), [6, 5, 4, 2, 1]);
         assert_eq!(selection(&history), Some((Selection::Row(2), 4)));
+    }
+
+    #[test]
+    fn reordering_filtered_entries_preserves_hidden_slots_and_selection() {
+        let mut history = History::default();
+        history.replace(
+            vec![
+                entry(5, "A match"),
+                entry(4, "B match"),
+                entry(3, "C"),
+                entry(2, "D match"),
+                entry(1, "E"),
+            ],
+            Some(5),
+        );
+        for id in [4, 3, 2] {
+            history.set_pinned(id, true);
+        }
+        history.filter("match", true);
+        history.select(1);
+        assert!(history.plan_reorder(1, 1).is_none());
+        assert!(history.plan_reorder(1, 2).is_none());
+        assert!(history.plan_reorder(1, 3).is_none());
+        let swap = history.plan_reorder(1, 0).unwrap();
+        assert!(history.apply_reorder(&swap));
+        assert!(!history.apply_reorder(&swap));
+        assert_eq!(visible_ids(&history), [2, 4]);
+        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
+        assert_eq!(history.recent().unwrap().id, 5);
+        history.filter("", false);
+        assert_eq!(visible_ids(&history), [5, 2, 3, 4, 1]);
+
+        let to_end = history.plan_reorder(0, 5).unwrap();
+        // The user can change filters while a committed request is being saved.
+        history.filter("match", false);
+        assert!(history.apply_reorder(&to_end));
+        assert_eq!(visible_ids(&history), [2, 4, 5]);
+        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
     }
 
     fn visible_ids(history: &History) -> Vec<i64> {

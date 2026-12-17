@@ -46,10 +46,15 @@ component HistoryRow inherits Rectangle {
     in property <bool> selected;
     in property <bool> show-time;
     in property <bool> recent;
+    in property <bool> grip-hovered;
+    in property <bool> dragged;
     callback clicked;
     callback toggle-pin;
     private property <length> pin-width: recent ? 0px : 32px;
+    private property <length> grip-width: recent ? 0px : Theme.grip-width;
+    private property <length> end-width: pin-width + grip-width;
 
+    opacity: dragged ? 0.55 : 1;
     border-radius: Theme.row-corner;
     border-width: 1px;
     border-color: selected ? Theme.border : transparent;
@@ -83,7 +88,7 @@ component HistoryRow inherits Rectangle {
     }
 
     time-label := Text {
-        x: parent.width - self.width - root.pin-width - 8px;
+        x: parent.width - self.width - root.end-width - 8px;
         width: show-time ? self.preferred-width : 0px;
         height: parent.height;
         text: entry.copied-time;
@@ -95,13 +100,13 @@ component HistoryRow inherits Rectangle {
 
     pointer := TouchArea {
         x: 0px;
-        width: parent.width - root.pin-width;
+        width: parent.width - root.end-width;
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
     }
 
     if !root.recent: ActionButton {
-        x: parent.width - root.pin-width;
+        x: parent.width - root.end-width;
         y: 4px;
         width: root.pin-width - 4px;
         height: parent.height - 8px;
@@ -110,6 +115,24 @@ component HistoryRow inherits Rectangle {
         label: root.entry.pinned ? "★" : "☆";
         accessible-label: root.entry.pinned ? "Снять закрепление" : "Закрепить запись";
         clicked => { root.toggle-pin(); }
+    }
+
+    if !root.recent: Rectangle {
+        x: parent.width - root.grip-width;
+        y: 4px;
+        width: root.grip-width;
+        height: parent.height - 8px;
+        background: root.grip-hovered ? Theme.icon : transparent;
+        border-radius: Theme.icon-corner;
+        accessible-role: text;
+        accessible-label: "Ручка перемещения";
+        Text {
+            text: "⠿";
+            color: root.grip-hovered ? Theme.accent : Theme.muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 17px;
+        }
     }
 }
 
@@ -127,6 +150,12 @@ export component ClipboardWindow inherits Window {
     private property <bool> pinned-only;
     private property <bool> confirming-deletion;
     private property <string> delete-summary;
+    private property <int> drag-source: -1;
+    private property <bool> dragging;
+    private property <int> drop-gap: root.dragging && root.pointer-near-history()
+        ? clamp(round((clamp(drag-grip.mouse-y, 0px, history.visible-height) - history.content-y)
+            / Theme.item-height), 0, root.entries.length)
+        : -1;
     callback activate(int);
     callback navigate(int);
     out property <int> initial-width: 720;
@@ -135,6 +164,7 @@ export component ClipboardWindow inherits Window {
     callback copy-recent;
     callback delete-selection;
     callback toggle-pin(int);
+    callback reorder-rows(int, int);
     callback finish-deletion(bool);
     callback refresh-dates;
     callback dismiss();
@@ -145,12 +175,29 @@ export component ClipboardWindow inherits Window {
     callback copy-query-selection(string, int, int);
 
     public function reset-view() {
+        root.cancel-reorder();
         root.reset-history-scroll();
         search.focus();
     }
 
     public function reset-history-scroll() {
         history.content-y = 0px;
+    }
+
+    public function cancel-reorder() {
+        root.dragging = false;
+        root.drag-source = -1;
+    }
+
+    pure function row-at(y: length) -> int {
+        return floor((y - history.content-y) / Theme.item-height);
+    }
+
+    pure function pointer-near-history() -> bool {
+        return drag-grip.mouse-y >= -Theme.drag-edge
+            && drag-grip.mouse-y <= history.visible-height + Theme.drag-edge
+            && drag-grip.x + drag-grip.mouse-x >= -10px
+            && drag-grip.x + drag-grip.mouse-x <= history.visible-width + 10px;
     }
 
     public function clear-filter() {
@@ -377,13 +424,17 @@ export component ClipboardWindow inherits Window {
                             vertical-alignment: center;
                         }
                         history := ListView {
+                            horizontal-scrollbar-policy: always-off;
                             for item[index] in root.entries: Rectangle {
                                 height: Theme.item-height;
                                 HistoryRow {
                                     height: parent.height - Theme.row-gap;
+                                    width: max(0px, history.visible-width - Theme.scrollbar-gutter);
                                     y: 0px;
                                     entry: item;
                                     selected: index == root.selected-index;
+                                    dragged: root.dragging && index == root.drag-source;
+                                    grip-hovered: drag-grip.has-hover && index == root.row-at(drag-grip.mouse-y);
                                     show-time: root.show-times;
                                     toggle-pin => { root.toggle-pin(index); }
                                     clicked => {
@@ -391,6 +442,66 @@ export component ClipboardWindow inherits Window {
                                         root.activate(index);
                                     }
                                 }
+                            }
+                        }
+                        Rectangle {
+                            visible: root.drop-gap >= 0 && root.drop-gap != root.drag-source
+                                && root.drop-gap != root.drag-source + 1;
+                            x: 4px;
+                            y: clamp(history.content-y + root.drop-gap * Theme.item-height,
+                                0px, max(0px, history.visible-height - self.height));
+                            width: max(0px, history.visible-width - Theme.scrollbar-gutter - 8px);
+                            height: 2px;
+                            border-radius: 1px;
+                            background: Theme.accent;
+                        }
+                        // Keep the pointer grab on the viewport when the source row scrolls away.
+                        drag-grip := TouchArea {
+                            x: max(0px, history.visible-width - Theme.scrollbar-gutter - self.width);
+                            width: Theme.grip-width;
+                            height: history.visible-height;
+                            enabled: root.entries.length > 1;
+                            mouse-cursor: root.dragging ? MouseCursor.grabbing
+                                : root.row-at(self.mouse-y) < root.entries.length
+                                    ? MouseCursor.grab : MouseCursor.default;
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.cancel) {
+                                    root.cancel-reorder();
+                                } else if (event.button == PointerEventButton.left && event.touch-finger-id == 0) {
+                                    if (event.kind == PointerEventKind.down) {
+                                        let row = root.row-at(self.mouse-y);
+                                        if (row >= 0 && row < root.entries.length) {
+                                            root.drag-source = row;
+                                            keyboard.focus();
+                                        }
+                                    } else if (event.kind == PointerEventKind.up) {
+                                        let source = root.drag-source;
+                                        let gap = root.drop-gap;
+                                        root.cancel-reorder();
+                                        if (source >= 0 && gap >= 0) {
+                                            root.reorder-rows(source, gap);
+                                        }
+                                    }
+                                }
+                            }
+                            moved => {
+                                if (root.drag-source >= 0 && !root.dragging
+                                    && max(abs(self.mouse-x - self.pressed-x), abs(self.mouse-y - self.pressed-y))
+                                        >= Theme.drag-threshold) {
+                                    root.dragging = true;
+                                }
+                            }
+                        }
+                        Timer {
+                            interval: 16ms;
+                            running: root.dragging && root.pointer-near-history()
+                                && (drag-grip.mouse-y < Theme.drag-edge
+                                    || drag-grip.mouse-y > history.visible-height - Theme.drag-edge);
+                            triggered => {
+                                let step = drag-grip.mouse-y < Theme.drag-edge
+                                    ? Theme.drag-scroll-step : -Theme.drag-scroll-step;
+                                history.content-y = clamp(history.content-y + step,
+                                    min(0px, history.visible-height - history.content-height), 0px);
                             }
                         }
                     }
@@ -509,6 +620,12 @@ export component ClipboardWindow inherits Window {
     keyboard := FocusScope {
         focus-on-click: false;
         key-pressed(event) => {
+            if (root.drag-source >= 0) {
+                if (event.text == Key.Escape) {
+                    root.cancel-reorder();
+                }
+                return accept;
+            }
             if (root.handle-filter-key(event)) {
                 return accept;
             }
@@ -522,7 +639,9 @@ export component ClipboardWindow inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape) {
-                root.dismiss();
+                if (!event.repeat) {
+                    root.dismiss();
+                }
                 return accept;
             }
             if (event.text == Key.Return) {

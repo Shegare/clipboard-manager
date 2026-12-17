@@ -15,7 +15,7 @@ use diesel::prelude::*;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
 
-use crate::history::Entry;
+use crate::history::{Entry, Reorder};
 
 pub const MAX_TEXT_BYTES: usize = 10 * 1024 * 1024;
 const LIMITS: Limits = Limits {
@@ -34,6 +34,7 @@ diesel::table! {
         copied_at -> BigInt,
         byte_size -> BigInt,
         pinned -> Bool,
+        display_order -> BigInt,
     }
 }
 
@@ -61,6 +62,7 @@ pub struct Change {
     pub deleted: Option<i64>,
     pub copied: Option<(i64, i64)>,
     pub pinned: Option<(i64, bool)>,
+    pub reordered: Option<Reorder>,
     pub recent_id: Option<i64>,
 }
 
@@ -72,6 +74,7 @@ enum Request {
     },
     Copied(i64, i64),
     TogglePin(i64),
+    Reorder(Reorder),
     Delete {
         id: i64,
         confirmed: bool,
@@ -97,6 +100,10 @@ impl Recorder {
 
     pub fn toggle_pin(&self, id: i64) {
         let _ = self.0.send(Request::TogglePin(id));
+    }
+
+    pub fn reorder(&self, reorder: Reorder) {
+        let _ = self.0.send(Request::Reorder(reorder));
     }
 
     pub fn delete(&self, id: i64, confirmed: bool) {
@@ -154,6 +161,7 @@ fn run(requests: Receiver<Request>, notify: &impl Fn(Event)) -> StorageResult<()
             }) => store.record(text, time, initial),
             Ok(Request::Copied(id, time)) => store.touch(id, time),
             Ok(Request::TogglePin(id)) => store.toggle_pin(id),
+            Ok(Request::Reorder(reorder)) => store.reorder(reorder),
             Ok(Request::Delete { id, confirmed }) => store.delete(id, confirmed),
             Err(RecvTimeoutError::Timeout) => Ok(None),
         };
@@ -253,7 +261,7 @@ impl Store {
             let recent_id = recent_id(db)?;
             let entries = text_history
                 .select((id, contents, copied_at, pinned))
-                .order(id.desc())
+                .order(display_order.desc())
                 .load_iter::<(i64, Vec<u8>, i64, bool), _>(db)?
                 .map(|row| {
                     let (entry_id, bytes, copy_time, is_pinned) = row?;
@@ -323,6 +331,7 @@ impl Store {
                 deleted: None,
                 copied: None,
                 pinned: None,
+                reordered: None,
                 recent_id,
             }))
         })
@@ -353,6 +362,7 @@ impl Store {
             Ok(Some(Change {
                 added: None,
                 pinned: (!removed.contains(&entry_id)).then_some((entry_id, is_pinned)),
+                reordered: None,
                 pruned: removed,
                 deleted: None,
                 copied: None,
@@ -380,6 +390,35 @@ impl Store {
                 deleted: Some(entry_id),
                 copied: None,
                 pinned: None,
+                reordered: None,
+                recent_id: recent_id(db)?,
+            }))
+        })
+    }
+
+    fn reorder(&mut self, reorder: Reorder) -> QueryResult<Option<Change>> {
+        use self::text_history::dsl::*;
+        self.db.immediate_transaction(|db| {
+            let rows = text_history
+                .select((id, display_order))
+                .order(display_order.desc())
+                .load::<(i64, i64)>(db)?;
+            let Some(mut positions) = reorder.slots(rows) else {
+                return Ok(None);
+            };
+            reorder.rotate(&mut positions);
+            for (entry_id, position) in reorder.ids().zip(positions) {
+                diesel::update(text_history.find(entry_id))
+                    .set(display_order.eq(position))
+                    .execute(db)?;
+            }
+            Ok(Some(Change {
+                added: None,
+                pruned: Vec::new(),
+                deleted: None,
+                copied: None,
+                pinned: None,
+                reordered: Some(reorder),
                 recent_id: recent_id(db)?,
             }))
         })
@@ -415,6 +454,7 @@ fn record_copy(db: &mut SqliteConnection, entry_id: i64, time: i64) -> QueryResu
         deleted: None,
         copied: Some((entry_id, time)),
         pinned: None,
+        reordered: None,
         recent_id: Some(entry_id),
     }))
 }
@@ -449,6 +489,7 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     use super::*;
+    use crate::history::History;
 
     #[test]
     fn migration_from_v1_preserves_order_text_ids_and_timestamps() {
@@ -460,6 +501,7 @@ mod tests {
         let text = "  первая строка\n\tвторая\0строка  ";
         {
             let mut store = Store::open(&path, LIMITS).unwrap();
+            store.db.revert_last_migration(MIGRATIONS).unwrap();
             store.db.revert_last_migration(MIGRATIONS).unwrap();
             store.db.revert_last_migration(MIGRATIONS).unwrap();
             store.db.revert_last_migration(MIGRATIONS).unwrap();
@@ -549,6 +591,7 @@ mod tests {
         // Downgrading would reintroduce the old uniqueness rule. Keep all rows on failure.
         store.db.revert_last_migration(MIGRATIONS).unwrap();
         store.db.revert_last_migration(MIGRATIONS).unwrap();
+        store.db.revert_last_migration(MIGRATIONS).unwrap();
         assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
         drop(store);
         let mut store = Store::open(&path, LIMITS).unwrap();
@@ -567,6 +610,90 @@ mod tests {
             .load::<(i64, i64)>(&mut store.db)
             .unwrap();
         assert_eq!(times, [(40, 50), (30, 30), (10, 35)]);
+    }
+
+    #[test]
+    fn manual_order_survives_migration_reorder_copy_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.db");
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        for (text, time) in [
+            ("E", 10),
+            ("D пара", 20),
+            ("C", 30),
+            ("B пара", 40),
+            ("A", 50),
+        ] {
+            store.record(text.into(), time, false).unwrap();
+        }
+        store.toggle_pin(2).unwrap();
+        store.toggle_pin(4).unwrap();
+        store.db.revert_last_migration(MIGRATIONS).unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        let snapshot = store.load().unwrap();
+        assert_eq!(snapshot.recent_id, Some(5));
+        assert_eq!(
+            snapshot
+                .entries
+                .iter()
+                .map(|entry| (entry.id, entry.copied_at, entry.pinned))
+                .collect::<Vec<_>>(),
+            [
+                (5, 50, false),
+                (4, 40, true),
+                (3, 30, false),
+                (2, 20, true),
+                (1, 10, false)
+            ]
+        );
+        let mut history = History::default();
+        history.replace(snapshot.entries, snapshot.recent_id);
+        history.filter("пара", true);
+        let move_up = history.plan_reorder(1, 0).unwrap();
+        let stale_move = history.plan_reorder(1, 0).unwrap();
+        let change = store.reorder(move_up).unwrap().unwrap();
+        assert_eq!(change.recent_id, Some(5));
+        assert!(store.reorder(stale_move).unwrap().is_none());
+        assert!(history.apply_reorder(&change.reordered.unwrap()));
+        history.filter("", false);
+        store
+            .reorder(history.plan_reorder(0, 5).unwrap())
+            .unwrap()
+            .unwrap();
+
+        let copy = store.record("A".into(), 60, false).unwrap().unwrap();
+        assert_eq!(copy.copied, Some((5, 60)));
+        assert!(copy.added.is_none());
+        assert_eq!(store.touch(2, 65).unwrap().unwrap().copied, Some((2, 65)));
+        let new_id = store
+            .record("новая".into(), 70, false)
+            .unwrap()
+            .unwrap()
+            .added
+            .unwrap()
+            .id;
+        drop(store);
+
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        let snapshot = store.load().unwrap();
+        assert_eq!(snapshot.recent_id, Some(new_id));
+        assert_eq!(
+            snapshot
+                .entries
+                .iter()
+                .map(|entry| (entry.id, entry.copied_at, entry.pinned))
+                .collect::<Vec<_>>(),
+            [
+                (new_id, 70, false),
+                (2, 65, true),
+                (3, 30, false),
+                (4, 40, true),
+                (1, 10, false),
+                (5, 60, false)
+            ]
+        );
     }
 
     #[test]

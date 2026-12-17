@@ -111,6 +111,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         for event in receiver.try_iter() {
             match event {
                 Event::History(storage::Event::Loaded(snapshot)) => {
+                    window.invoke_cancel_reorder();
                     event_history
                         .borrow_mut()
                         .replace(snapshot.entries, snapshot.recent_id);
@@ -118,6 +119,14 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     show_selection(&window, &event_history.borrow(), &event_preview);
                 }
                 Event::History(storage::Event::Changed(change)) => {
+                    if change.added.is_some()
+                        || change.deleted.is_some()
+                        || change.pinned.is_some()
+                        || change.reordered.is_some()
+                        || !change.pruned.is_empty()
+                    {
+                        window.invoke_cancel_reorder();
+                    }
                     let mut history = event_history.borrow_mut();
                     let today = Local::now().date_naive();
                     for id in change.pruned {
@@ -146,6 +155,11 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     }
                     if let Some((id, pinned)) = change.pinned {
                         history.set_pinned(id, pinned);
+                        refresh_rows(&rows, &history, today);
+                    }
+                    if let Some(reorder) = change.reordered
+                        && history.apply_reorder(&reorder)
+                    {
                         refresh_rows(&rows, &history, today);
                     }
                     history.set_recent(change.recent_id);
@@ -203,6 +217,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             .borrow_mut()
             .filter(query.as_str(), pinned_only);
         if changed {
+            window.invoke_cancel_reorder();
             let history = search_history.borrow();
             window.set_has_query(history.has_query());
             window.invoke_refresh_dates();
@@ -229,6 +244,17 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             return true;
         }
         false
+    });
+
+    let reorder_history = history.clone();
+    let reorder_recorder = recorder.clone();
+    window.on_reorder_rows(move |source, gap| {
+        if let Some(recorder) = &reorder_recorder
+            && let (Ok(source), Ok(gap)) = (usize::try_from(source), usize::try_from(gap))
+            && let Some(reorder) = reorder_history.borrow().plan_reorder(source, gap)
+        {
+            recorder.reorder(reorder);
+        }
     });
 
     let pin_history = history.clone();
@@ -515,6 +541,7 @@ fn hide(
 ) -> Result<(), PlatformError> {
     pending.set(None);
     window.hide()?;
+    window.invoke_cancel_reorder();
     window.invoke_finish_deletion(false);
     preview.select(window, None);
     let _ = tray_visibility.send(false);
