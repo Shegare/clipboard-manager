@@ -246,14 +246,29 @@ impl Store {
 
         let limits = self.limits;
         self.db.immediate_transaction(|db| {
-            let existing = text_history.filter(contents.eq(text.as_bytes()));
             let duplicate = if initial {
+                // Wayland replays the active clipboard when the manager connects.
+                let existing = text_history
+                    .filter(byte_size.eq(text.len() as i64))
+                    .filter(contents.eq(text.as_bytes()));
                 diesel::select(diesel::dsl::exists(existing)).get_result::<bool>(db)?
             } else {
-                diesel::update(existing)
-                    .set(copied_at.eq(time))
-                    .execute(db)?
-                    != 0
+                let latest_id = text_history
+                    .select(id)
+                    .order(id.desc())
+                    .first::<i64>(db)
+                    .optional()?;
+                if let Some(latest_id) = latest_id {
+                    let repeated = text_history
+                        .find(latest_id)
+                        .filter(contents.eq(text.as_bytes()));
+                    diesel::update(repeated)
+                        .set(copied_at.eq(time))
+                        .execute(db)?
+                        != 0
+                } else {
+                    false
+                }
             };
             if duplicate {
                 return Ok(None);
@@ -313,15 +328,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migration_and_reopen_preserve_order_text_ids_and_timestamps() {
+    fn migration_from_v1_preserves_order_text_ids_and_timestamps() {
         use self::text_history::dsl::*;
         let directory = tempfile::tempdir().unwrap();
         let path = directory
             .path()
             .join(OsStr::from_bytes(b"data #?%\xff/history.db"));
         let text = "  первая строка\n\tвторая\0строка  ";
-        let first = {
+        let (first, last_id) = {
             let mut store = Store::open(&path, LIMITS).unwrap();
+            store.db.revert_last_migration(MIGRATIONS).unwrap();
             let first = store
                 .record(text.into(), 10, true)
                 .unwrap()
@@ -330,17 +346,18 @@ mod tests {
                 .unwrap();
             store.record("B".into(), 20, false).unwrap();
             store.record("C".into(), 30, false).unwrap();
-            assert!(store.record(text.into(), 40, false).unwrap().is_none());
-            assert_eq!(
-                text_history
-                    .find(first.id)
-                    .select(copied_at)
-                    .first::<i64>(&mut store.db)
-                    .unwrap(),
-                40
-            );
+            let last_id = store
+                .record("D".into(), 40, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap()
+                .id;
+            diesel::delete(text_history.find(last_id))
+                .execute(&mut store.db)
+                .unwrap();
             store.touch(first.id, 50).unwrap();
-            first
+            (first, last_id)
         };
 
         let mut store = Store::open(&path, LIMITS).unwrap();
@@ -360,11 +377,63 @@ mod tests {
             .first::<(i64, i64)>(&mut store.db)
             .unwrap();
         assert_eq!(dates, (10, 50));
+        let added = store
+            .record(text.into(), 70, false)
+            .unwrap()
+            .unwrap()
+            .added
+            .unwrap();
+        assert!(added.id > last_id);
         assert_eq!(
             fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
             0o700
         );
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn consecutive_repeats_touch_only_the_latest_added_entry() {
+        use self::text_history::dsl::*;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data/history.db");
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        let first = store
+            .record("Тест".into(), 10, false)
+            .unwrap()
+            .unwrap()
+            .added
+            .unwrap();
+        assert!(store.record("Тест".into(), 20, false).unwrap().is_none());
+        store.record("Тест2".into(), 30, false).unwrap();
+        store.touch(first.id, 35).unwrap();
+        let new_id = store
+            .record("Тест".into(), 40, false)
+            .unwrap()
+            .unwrap()
+            .added
+            .unwrap()
+            .id;
+        assert!(store.record("Тест".into(), 50, false).unwrap().is_none());
+
+        // Downgrading would reintroduce the old uniqueness rule. Keep all rows on failure.
+        assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
+        drop(store);
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        let entries = store.load().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.text.as_ref())
+                .collect::<Vec<_>>(),
+            ["Тест", "Тест2", "Тест"]
+        );
+        assert_eq!(entries[0].id, new_id);
+        let times = text_history
+            .select((added_at, copied_at))
+            .order(id.desc())
+            .load::<(i64, i64)>(&mut store.db)
+            .unwrap();
+        assert_eq!(times, [(40, 50), (30, 30), (10, 35)]);
     }
 
     #[test]
@@ -379,11 +448,16 @@ mod tests {
             },
         )
         .unwrap();
+        let a = store
+            .record("a".into(), 10, false)
+            .unwrap()
+            .unwrap()
+            .added
+            .unwrap();
+        store.touch(a.id, 40).unwrap();
         let mut record = |text: &str, time| store.record(text.into(), time, false).unwrap();
-        let a = record("a", 10).unwrap().added.unwrap();
         let b = record("b", 20).unwrap().added.unwrap();
         let c = record("c", 30).unwrap().added.unwrap();
-        assert!(record("a", 40).is_none());
         let d = record("d", 50).unwrap();
         assert_eq!(d.removed, [a.id]);
         let d = d.added.unwrap();
