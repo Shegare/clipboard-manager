@@ -7,8 +7,10 @@ edition = "2024"
 calloop = "0.14"
 calloop-wayland-source = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crc32fast = "1"
 diesel = { version = "2.3", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
 diesel_migrations = { version = "2.3", default-features = false, features = ["sqlite"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
 percent-encoding = "2"
 rustix = { version = "1", features = ["fs", "net", "pipe"] }

@@ -33,17 +33,19 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
-use crate::storage::MAX_TEXT_BYTES;
+use crate::history::Content;
+use crate::storage::{MAX_PNG_BYTES, MAX_TEXT_BYTES, read_png};
 
 use self::paste::{Attempt, Focus, Keyboard};
 
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+const PNG_MIME: &str = "image/png";
 const MAX_PENDING_READS: usize = 16;
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub enum Event {
     Captured {
-        text: Arc<str>,
+        payload: Payload,
         initial: bool,
     },
     Confirmed {
@@ -59,12 +61,28 @@ pub enum Failure {
     Monitoring,
     MonitoringStopped,
     Transfer,
+    ImageUnavailable,
 }
 
 pub struct CopyRequest {
     pub entry_id: Option<i64>,
-    pub text: Arc<str>,
+    pub content: Content,
     pub hide_request: Option<u64>,
+}
+
+#[derive(Clone)]
+pub enum Payload {
+    Text(Arc<str>),
+    Png(Arc<Vec<u8>>),
+}
+
+impl Payload {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Png(png) => png,
+        }
+    }
 }
 
 pub enum Command {
@@ -135,7 +153,18 @@ fn run(commands: Channel<Command>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<
     WaylandSource::new(connection, queue).insert(handle.clone())?;
     handle.insert_source(commands, move |command, (), state| match command {
         channel::Event::Msg(Command::Copy(copy)) => {
-            let source = state.publish(copy.text);
+            let payload = match copy.content {
+                Content::Text(text) => Payload::Text(text),
+                Content::Image(path) => match read_png(&path) {
+                    Ok(bytes) => Payload::Png(Arc::new(bytes)),
+                    Err(error) => {
+                        eprintln!("clipboard-manager: Failed to read a stored image: {error}");
+                        (state.notify)(Event::Unavailable(Failure::ImageUnavailable));
+                        return;
+                    }
+                },
+            };
+            let source = state.publish(payload);
             state.pending_paste = copy.hide_request.map(|id| (id, source));
             if let Some(entry_id) = copy.entry_id {
                 display.sync(
@@ -175,9 +204,9 @@ fn run(commands: Channel<Command>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<
         event_loop.dispatch(timeout, &mut state)?;
         state.deliver_captures();
         if state.selection_empty
-            && let Some(text) = state.backup.take()
+            && let Some(payload) = state.backup.take()
         {
-            state.publish(text);
+            state.publish(payload);
         }
     }
 
@@ -189,7 +218,7 @@ struct Capture {
     initial: bool,
     deadline: Instant,
     transfer: Option<RegistrationToken>,
-    text: Option<Arc<str>>,
+    payload: Option<Payload>,
 }
 
 struct State {
@@ -202,7 +231,7 @@ struct State {
     generation: u64,
     receiving_initial_selection: bool,
     captures: VecDeque<Capture>,
-    backup: Option<Arc<str>>,
+    backup: Option<Payload>,
     selection_empty: bool,
     stopped: bool,
     keyboard: Option<Keyboard>,
@@ -210,13 +239,17 @@ struct State {
 }
 
 impl State {
-    fn publish(&mut self, text: Arc<str>) -> ExtDataControlSourceV1 {
+    fn publish(&mut self, payload: Payload) -> ExtDataControlSourceV1 {
         self.generation += 1;
         self.backup = None;
         self.selection_empty = false;
         self.pending_paste = None;
-        let source = self.manager.create_data_source(&self.queue_handle, text);
-        for mime in TEXT_MIMES {
+        let mimes: &[_] = match &payload {
+            Payload::Text(_) => &TEXT_MIMES,
+            Payload::Png(_) => &[PNG_MIME],
+        };
+        let source = self.manager.create_data_source(&self.queue_handle, payload);
+        for &mime in mimes {
             source.offer(mime.into());
         }
         source.offer(self.own_mime.clone());
@@ -283,7 +316,7 @@ impl State {
                 initial: self.receiving_initial_selection,
                 deadline: Instant::now() + READ_TIMEOUT,
                 transfer: Some(transfer),
-                text: None,
+                payload: None,
             });
         }
     }
@@ -296,16 +329,22 @@ impl State {
         let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
         fcntl_setfl(&reader, OFlags::NONBLOCK)?;
         let generation = self.generation;
+        let is_png = mime.eq_ignore_ascii_case(PNG_MIME);
+        let max_bytes = if is_png {
+            MAX_PNG_BYTES
+        } else {
+            MAX_TEXT_BYTES
+        };
         let mut bytes = Vec::new();
         let transfer = self
             .handle
             .insert_source(
                 Generic::new(File::from(reader), Interest::READ, Mode::Level),
                 move |_, file, state| {
-                    let remaining = (MAX_TEXT_BYTES + 1 - bytes.len()) as u64;
+                    let remaining = (max_bytes + 1 - bytes.len()) as u64;
                     let read = file.as_ref().take(remaining).read_to_end(&mut bytes);
                     if matches!(&read, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
-                        && bytes.len() <= MAX_TEXT_BYTES
+                        && bytes.len() <= max_bytes
                     {
                         return Ok(PostAction::Continue);
                     }
@@ -316,10 +355,15 @@ impl State {
                         .find(|c| c.generation == generation)
                     {
                         capture.transfer = None;
-                        if read.is_ok() && bytes.len() <= MAX_TEXT_BYTES {
-                            capture.text = String::from_utf8(std::mem::take(&mut bytes))
-                                .ok()
-                                .map(Arc::from);
+                        if read.is_ok() && bytes.len() <= max_bytes {
+                            let bytes = std::mem::take(&mut bytes);
+                            capture.payload = if is_png {
+                                Some(Payload::Png(Arc::new(bytes)))
+                            } else {
+                                String::from_utf8(bytes)
+                                    .ok()
+                                    .map(|text| Payload::Text(text.into()))
+                            };
                         }
                     }
                     Ok(PostAction::Remove)
@@ -348,32 +392,33 @@ impl State {
         if let Some(transfer) = capture.transfer {
             self.handle.remove(transfer);
         }
-        if let Some(text) = capture.text {
+        if let Some(payload) = capture.payload {
             if capture.generation == self.generation {
-                self.backup = Some(text.clone());
+                self.backup = Some(payload.clone());
             }
             (self.notify)(Event::Captured {
-                text,
+                payload,
                 initial: capture.initial,
             });
         }
     }
 
-    fn send(&self, fd: OwnedFd, text: Arc<str>) -> io::Result<()> {
+    fn send(&self, fd: OwnedFd, payload: Payload) -> io::Result<()> {
         fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
         let mut offset = 0;
         self.handle
             .insert_source(
                 Generic::new(File::from(fd), Interest::WRITE, Mode::Level),
                 move |_, file, _| {
-                    let remaining = &text.as_bytes()[offset..];
+                    let bytes = payload.bytes();
+                    let remaining = &bytes[offset..];
                     if remaining.is_empty() {
                         return Ok(PostAction::Remove);
                     }
                     match file.as_ref().write(remaining) {
                         Ok(written) if written > 0 => {
                             offset += written;
-                            if offset < text.len() {
+                            if offset < bytes.len() {
                                 return Ok(PostAction::Continue);
                             }
                         }
@@ -393,6 +438,17 @@ impl State {
 fn choose_mime<'a>(mimes: &'a [String], own_mime: &str) -> Option<&'a String> {
     if mimes.iter().any(|mime| mime == own_mime) {
         return None;
+    }
+    let file_offer = mimes.iter().any(|mime| {
+        mime.eq_ignore_ascii_case("text/uri-list")
+            || mime.eq_ignore_ascii_case("x-special/gnome-copied-files")
+    });
+    if !file_offer
+        && let Some(png) = mimes
+            .iter()
+            .find(|mime| mime.eq_ignore_ascii_case(PNG_MIME))
+    {
+        return Some(png);
     }
     TEXT_MIMES.iter().find_map(|preferred| {
         mimes
@@ -460,19 +516,19 @@ impl Dispatch<ExtDataControlOfferV1, Mutex<Vec<String>>> for State {
     }
 }
 
-impl Dispatch<ExtDataControlSourceV1, Arc<str>> for State {
+impl Dispatch<ExtDataControlSourceV1, Payload> for State {
     fn event(
         state: &mut Self,
         source: &ExtDataControlSourceV1,
         event: source::Event,
-        text: &Arc<str>,
+        payload: &Payload,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
             source::Event::Send { mime_type, fd } if mime_type != state.own_mime => {
-                if let Err(error) = state.send(fd, text.clone()) {
-                    eprintln!("clipboard-manager: Clipboard text transfer failed: {error}");
+                if let Err(error) = state.send(fd, payload.clone()) {
+                    eprintln!("clipboard-manager: Clipboard transfer failed: {error}");
                     (state.notify)(Event::Unavailable(Failure::Transfer));
                 }
             }
@@ -530,6 +586,8 @@ mod tests {
             choose_mime(&mimes, own).map(String::as_str),
             Some("text/plain;charset=UTF-8")
         );
+        mimes.remove(1);
+        assert_eq!(choose_mime(&mimes, own).map(String::as_str), Some(PNG_MIME));
         mimes.push(own.into());
         assert_eq!(choose_mime(&mimes, own), None);
     }

@@ -1,11 +1,18 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct Entry {
     pub id: i64,
-    pub text: Arc<str>,
+    pub content: Content,
     pub copied_at: i64,
     pub pinned: bool,
+}
+
+#[derive(Clone)]
+pub enum Content {
+    Text(Arc<str>),
+    Image(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +194,9 @@ impl History {
     }
 
     fn matches_filter(&self, entry: &Entry) -> bool {
-        (!self.pinned_only || entry.pinned) && matches_query(&entry.text, &self.query)
+        (!self.pinned_only || entry.pinned)
+            && (self.query.is_empty()
+                || matches!(&entry.content, Content::Text(text) if matches_query(text, &self.query)))
     }
 
     pub fn visible_entry(&self, index: usize) -> Option<&Entry> {
@@ -305,7 +314,7 @@ impl History {
 }
 
 fn matches_query(text: &str, query: &str) -> bool {
-    query.is_empty() || text.contains(query) || text.to_lowercase().contains(query)
+    text.contains(query) || text.to_lowercase().contains(query)
 }
 
 #[cfg(test)]
@@ -574,7 +583,7 @@ mod tests {
     fn entry(id: i64, text: &str) -> Entry {
         Entry {
             id,
-            text: text.into(),
+            content: Content::Text(text.into()),
             copied_at: 0,
             pinned: false,
         }

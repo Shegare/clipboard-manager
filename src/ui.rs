@@ -13,7 +13,7 @@ use slint::{
 
 use crate::clipboard::paste::{self, Target};
 use crate::clipboard::{self, CopyRequest, Failure};
-use crate::history::{Entry, History, Selection};
+use crate::history::{Content, Entry, History, Selection};
 use crate::ipc::{Command, Reply, Server};
 use crate::{storage, tray};
 
@@ -70,9 +70,9 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let clipboard_recorder = recorder.clone();
     let notify_preview = notify.clone();
     let clipboard = clipboard::start(move |event| match event {
-        clipboard::Event::Captured { text, initial } => {
+        clipboard::Event::Captured { payload, initial } => {
             if let Some(recorder) = &clipboard_recorder {
-                recorder.capture(text, initial);
+                recorder.capture(payload, initial);
             }
         }
         clipboard::Event::Confirmed {
@@ -181,7 +181,8 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                         }
                         Failure::Monitoring => "Наблюдение за буфером обмена недоступно",
                         Failure::MonitoringStopped => "Наблюдение за буфером обмена завершено",
-                        Failure::Transfer => "Не удалось передать текст из буфера обмена",
+                        Failure::Transfer => "Не удалось передать данные из буфера обмена",
+                        Failure::ImageUnavailable => "Не удалось прочитать сохранённое изображение",
                     };
                     window.set_error_message(message.into());
                 }
@@ -280,7 +281,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         {
             if entry.pinned {
                 delete_target.set(Some(entry.id));
-                window.invoke_open_delete_prompt(summarize(&entry.text));
+                window.invoke_open_delete_prompt(entry_summary(entry));
             } else {
                 recorder.delete(entry.id, false);
             }
@@ -310,7 +311,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         {
             let request = CopyRequest {
                 entry_id: None,
-                text: text.into(),
+                content: Content::Text(text.into()),
                 hide_request: None,
             };
             if query_clipboard
@@ -343,7 +344,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             });
             let request = CopyRequest {
                 entry_id: Some(entry.id),
-                text: entry.text.clone(),
+                content: entry.content.clone(),
                 hide_request,
             };
             if clipboard
@@ -555,7 +556,7 @@ fn show_window_error(window: &ClipboardWindow, error: &PlatformError) {
 
 fn show_copy_error(window: &ClipboardWindow) {
     eprintln!("clipboard-manager: Clipboard service is unavailable for copying.");
-    window.set_error_message("Не удалось скопировать текст в буфер обмена".into());
+    window.set_error_message("Не удалось скопировать запись в буфер обмена".into());
 }
 
 fn show_selection(window: &ClipboardWindow, history: &History, preview: &Preview) {
@@ -596,9 +597,17 @@ fn row_item(entry: &Entry, today: NaiveDate) -> HistoryItem {
         .map(|date| format_copy_time(date.with_timezone(&Local).naive_local(), today))
         .unwrap_or_default();
     HistoryItem {
-        summary: summarize(&entry.text),
+        summary: entry_summary(entry),
         copied_time: copied_time.into(),
         pinned: entry.pinned,
+        is_image: matches!(entry.content, Content::Image(_)),
+    }
+}
+
+fn entry_summary(entry: &Entry) -> SharedString {
+    match &entry.content {
+        Content::Text(text) => summarize(text),
+        Content::Image(_) => "Изображение".into(),
     }
 }
 

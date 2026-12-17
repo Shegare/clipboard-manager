@@ -8,7 +8,7 @@ use std::thread;
 
 use slint::{SharedString, VecModel};
 
-use crate::history::Entry;
+use crate::history::{Content, Entry};
 
 use super::ClipboardWindow;
 
@@ -78,8 +78,12 @@ impl Preview {
         let Some(entry) = entry else {
             return;
         };
-        if entry.text.len() <= BLOCK_BYTES {
-            let block = SharedString::from(entry.text.as_ref());
+        let Content::Text(text) = &entry.content else {
+            window.set_preview_status("Изображение PNG".into());
+            return;
+        };
+        if text.len() <= BLOCK_BYTES {
+            let block = SharedString::from(text.as_ref());
             window.set_preview_blocks(Rc::new(VecModel::from(vec![block])).into());
             return;
         }
@@ -89,7 +93,7 @@ impl Preview {
             .requests
             .send(Request {
                 generation,
-                text: entry.text.clone(),
+                text: text.clone(),
             })
             .is_err()
         {
