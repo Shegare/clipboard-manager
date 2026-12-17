@@ -1,27 +1,34 @@
 use std::cell::Cell;
 use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
-use slint::{SharedString, VecModel};
+use slint::{Image, SharedString, VecModel};
 
 use crate::history::{Content, Entry};
 
-use super::ClipboardWindow;
+use super::{ClipboardWindow, pictures};
 
 const BLOCK_BYTES: usize = 2048;
 
 struct Request {
     generation: u64,
-    text: Arc<str>,
+    content: Content,
 }
 
 pub(super) struct Ready {
     generation: u64,
-    blocks: Vec<SharedString>,
+    content: Rendered,
+}
+
+enum Rendered {
+    Text(Vec<SharedString>),
+    Image(pictures::Pixels),
+    Unavailable,
 }
 
 pub(super) struct Preview {
@@ -42,17 +49,21 @@ impl Preview {
                     if request.generation != current.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let mut blocks = Vec::new();
-                    for block in text_blocks(&request.text) {
-                        if request.generation != current.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        blocks.push(SharedString::from(block));
-                    }
+                    let content = match request.content {
+                        Content::Text(text) => Rendered::Text(
+                            text_blocks(&text)
+                                .take_while(|_| {
+                                    request.generation == current.load(Ordering::Relaxed)
+                                })
+                                .map(SharedString::from)
+                                .collect(),
+                        ),
+                        Content::Image(path) => load_image(path),
+                    };
                     if request.generation == current.load(Ordering::Relaxed) {
                         notify(Ready {
                             generation: request.generation,
-                            blocks,
+                            content,
                         });
                     }
                 }
@@ -73,16 +84,15 @@ impl Preview {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         window.set_preview_blocks(Default::default());
         window.set_preview_status(SharedString::default());
+        window.set_preview_image(Image::default());
         window.invoke_reset_preview();
 
         let Some(entry) = entry else {
             return;
         };
-        let Content::Text(text) = &entry.content else {
-            window.set_preview_status("Изображение PNG".into());
-            return;
-        };
-        if text.len() <= BLOCK_BYTES {
+        if let Content::Text(text) = &entry.content
+            && text.len() <= BLOCK_BYTES
+        {
             let block = SharedString::from(text.as_ref());
             window.set_preview_blocks(Rc::new(VecModel::from(vec![block])).into());
             return;
@@ -93,7 +103,7 @@ impl Preview {
             .requests
             .send(Request {
                 generation,
-                text: text.clone(),
+                content: entry.content.clone(),
             })
             .is_err()
         {
@@ -103,9 +113,28 @@ impl Preview {
     }
 
     pub(super) fn show(&self, window: &ClipboardWindow, ready: Ready) {
-        if ready.generation == self.generation.load(Ordering::Relaxed) {
-            window.set_preview_blocks(Rc::new(VecModel::from(ready.blocks)).into());
-            window.set_preview_status(SharedString::default());
+        if ready.generation != self.generation.load(Ordering::Relaxed) {
+            return;
+        }
+        window.set_preview_status(SharedString::default());
+        match ready.content {
+            Rendered::Text(blocks) => {
+                window.set_preview_blocks(Rc::new(VecModel::from(blocks)).into())
+            }
+            Rendered::Image(pixels) => window.set_preview_image(Image::from_rgba8(pixels)),
+            Rendered::Unavailable => {
+                window.set_preview_status("Не удалось загрузить изображение".into())
+            }
+        }
+    }
+}
+
+fn load_image(path: PathBuf) -> Rendered {
+    match pictures::load_png(&path) {
+        Ok(image) => Rendered::Image(pictures::pixel_buffer(image.into_rgba8())),
+        Err(error) => {
+            eprintln!("clipboard-manager: Failed to load the image preview: {error}");
+            Rendered::Unavailable
         }
     }
 }

@@ -1,3 +1,4 @@
+mod pictures;
 mod preview;
 
 use std::cell::{Cell, RefCell};
@@ -17,7 +18,7 @@ use crate::history::{Content, Entry, History, Selection};
 use crate::ipc::{Command, Reply, Server};
 use crate::{storage, tray};
 
-use self::preview::Preview;
+use self::{pictures::Thumbnails, preview::Preview};
 
 slint::include_modules!();
 
@@ -26,6 +27,7 @@ enum Event {
     ClipboardUnavailable(Failure),
     Copied(u64),
     PreviewReady(preview::Ready),
+    ThumbnailReady(pictures::ThumbnailReady),
 }
 
 pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
@@ -69,6 +71,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let recorder = storage.as_ref().ok().map(storage::Worker::recorder);
     let clipboard_recorder = recorder.clone();
     let notify_preview = notify.clone();
+    let notify_thumbnail = notify.clone();
     let clipboard = clipboard::start(move |event| match event {
         clipboard::Event::Captured { payload, initial } => {
             if let Some(recorder) = &clipboard_recorder {
@@ -101,6 +104,21 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             std::io::Error::other(format!("Failed to start preview worker: {error}"))
         })?,
     );
+    let thumbnails = Rc::new(
+        Thumbnails::start(move |ready| notify_thumbnail(Event::ThumbnailReady(ready))).map_err(
+            |error| std::io::Error::other(format!("Failed to start thumbnail worker: {error}")),
+        )?,
+    );
+    let thumbnail_window = window.as_weak();
+    let thumbnail_history = history.clone();
+    let visible_thumbnails = thumbnails.clone();
+    window.on_refresh_thumbnails(move || {
+        if let Some(window) = thumbnail_window.upgrade()
+            && let Ok(history) = thumbnail_history.try_borrow()
+        {
+            visible_thumbnails.refresh(&window, &history);
+        }
+    });
     let event_preview = preview.clone();
     let event_target = paste_target.clone();
     let event_clipboard = clipboard.as_ref().ok().cloned();
@@ -117,6 +135,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                         .replace(snapshot.entries, snapshot.recent_id);
                     window.invoke_refresh_dates();
                     show_selection(&window, &event_history.borrow(), &event_preview);
+                    window.invoke_refresh_thumbnails();
                 }
                 Event::History(storage::Event::Changed(change)) => {
                     if change.added.is_some()
@@ -168,6 +187,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     if selected_deleted && history.selection().is_some() {
                         window.invoke_reveal_selection();
                     }
+                    thumbnails.refresh(&window, &history);
                 }
                 Event::History(storage::Event::Unavailable) => {
                     window.set_error_message("Не удалось сохранить или загрузить историю".into());
@@ -203,6 +223,10 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                 }
                 Event::Copied(_) => {}
                 Event::PreviewReady(ready) => event_preview.show(&window, ready),
+                Event::ThumbnailReady(ready) => {
+                    thumbnails.finish(ready);
+                    window.invoke_refresh_thumbnails();
+                }
             }
         }
     });
@@ -228,6 +252,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             } else {
                 window.invoke_reset_history_scroll();
             }
+            window.invoke_refresh_thumbnails();
         }
     });
 
@@ -529,6 +554,7 @@ fn show(
         window.invoke_reset_view();
         paste_target.set(Target::capture());
         window.show()?;
+        window.invoke_refresh_thumbnails();
         let _ = tray_visibility.send(true);
     }
     Ok(())
@@ -600,7 +626,10 @@ fn row_item(entry: &Entry, today: NaiveDate) -> HistoryItem {
         summary: entry_summary(entry),
         copied_time: copied_time.into(),
         pinned: entry.pinned,
-        is_image: matches!(entry.content, Content::Image(_)),
+        image_key: match &entry.content {
+            Content::Text(_) => SharedString::default(),
+            Content::Image(_) => entry.id.to_string().into(),
+        },
     }
 }
 

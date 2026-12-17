@@ -1,4 +1,4 @@
-import { ListView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 component Caption inherits Text {
@@ -11,7 +11,17 @@ export struct HistoryItem {
     summary: string,
     copied-time: string,
     pinned: bool,
-    is-image: bool,
+    image-key: string,
+}
+
+export struct HistoryThumbnail {
+    key: string,
+    source: image,
+}
+
+export struct ThumbnailStrip {
+    first: int,
+    items: [HistoryThumbnail],
 }
 
 component ActionButton inherits Rectangle {
@@ -44,6 +54,7 @@ component ActionButton inherits Rectangle {
 
 component HistoryRow inherits Rectangle {
     in property <HistoryItem> entry;
+    in property <HistoryThumbnail> thumbnail;
     in property <bool> selected;
     in property <bool> show-time;
     in property <bool> recent;
@@ -54,6 +65,7 @@ component HistoryRow inherits Rectangle {
     private property <length> pin-width: recent ? 0px : 32px;
     private property <length> grip-width: recent ? 0px : Theme.grip-width;
     private property <length> end-width: pin-width + grip-width;
+    private property <bool> has-thumbnail: entry.image-key == thumbnail.key && thumbnail.source.width > 0;
 
     opacity: dragged ? 0.55 : 1;
     border-radius: Theme.row-corner;
@@ -68,14 +80,32 @@ component HistoryRow inherits Rectangle {
         height: 25px;
         border-radius: Theme.icon-corner;
         background: Theme.icon;
-        Text {
-            text: entry.is-image ? "▧" : "Aa";
+        clip: true;
+        if entry.image-key == "": Text {
+            text: "Aa";
             color: Theme.accent;
             font-family: Theme.mono;
             font-size: Theme.caption-size;
             font-weight: 600;
             horizontal-alignment: center;
             vertical-alignment: center;
+        }
+        if entry.image-key != "" && !root.has-thumbnail: Path {
+            width: 16px;
+            height: 16px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            stroke: Theme.accent;
+            stroke-width: 1.15px;
+            commands: "M 2 2 H 14 V 14 H 2 Z M 2 11 L 6 7 L 9 10 L 11 8 L 14 11 M 11 5 h 1";
+        }
+        if root.has-thumbnail: Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.thumbnail.source;
+            image-fit: cover;
         }
     }
 
@@ -146,9 +176,17 @@ export component ClipboardWindow inherits Window {
     private property <bool> show-times: self.width - 2 * Theme.panel-padding > 315px;
     in property <[string]> preview-blocks;
     in property <string> preview-status;
+    in property <image> preview-image;
+    in property <ThumbnailStrip> thumbnail-strip;
+    in property <HistoryThumbnail> recent-thumbnail;
+    out property <int> first-thumbnail-row: root.row-at(0px);
+    out property <int> end-thumbnail-row: root.row-at(history.visible-height) + 1;
     in property <string> error-message;
     in property <bool> has-query;
     private property <bool> pinned-only;
+    private property <bool> has-picture: root.preview-image.width > 0;
+    private property <bool> actual-size;
+    private property <HistoryThumbnail> empty-thumbnail;
     private property <bool> confirming-deletion;
     private property <string> delete-summary;
     private property <int> drag-source: -1;
@@ -168,12 +206,22 @@ export component ClipboardWindow inherits Window {
     callback reorder-rows(int, int);
     callback finish-deletion(bool);
     callback refresh-dates;
+    callback refresh-thumbnails;
     callback dismiss();
     callback receive-events();
     callback receive-commands();
     callback filter-changed(string, bool);
     callback type-into-search(string) -> bool;
     callback copy-query-selection(string, int, int);
+
+    changed first-thumbnail-row => { root.refresh-thumbnails(); }
+    changed end-thumbnail-row => { root.refresh-thumbnails(); }
+
+    pure function thumbnail-at(index: int) -> HistoryThumbnail {
+        let relative = index - root.thumbnail-strip.first;
+        return relative >= 0 && relative < root.thumbnail-strip.items.length
+            ? root.thumbnail-strip.items[relative] : root.empty-thumbnail;
+    }
 
     public function reset-view() {
         root.cancel-reorder();
@@ -263,6 +311,13 @@ export component ClipboardWindow inherits Window {
 
     public function reset-preview() {
         preview.content-y = 0px;
+        root.set-image-scale(false);
+    }
+
+    function set-image-scale(actual: bool) {
+        root.actual-size = actual;
+        image-scroll.content-x = 0px;
+        image-scroll.content-y = 0px;
     }
 
     public function reveal-selection() {
@@ -406,6 +461,7 @@ export component ClipboardWindow inherits Window {
                         HistoryRow {
                             height: Theme.item-height;
                             entry: root.recent-entry;
+                            thumbnail: root.recent-thumbnail;
                             selected: root.recent-selected;
                             show-time: root.show-times;
                             recent: true;
@@ -433,6 +489,7 @@ export component ClipboardWindow inherits Window {
                                     width: max(0px, history.visible-width - Theme.scrollbar-gutter);
                                     y: 0px;
                                     entry: item;
+                                    thumbnail: root.thumbnail-at(index);
                                     selected: index == root.selected-index;
                                     dragged: root.dragging && index == root.drag-source;
                                     grip-hovered: drag-grip.has-hover && index == root.row-at(drag-grip.mouse-y);
@@ -519,11 +576,51 @@ export component ClipboardWindow inherits Window {
                         padding: 14px;
                         spacing: 10px;
 
-                        Caption { text: "Предпросмотр"; }
+                        if !root.has-picture: Caption { text: "Предпросмотр"; }
+
+                        if root.has-picture: Rectangle {
+                            private property <bool> compact: self.width < 230px;
+                            height: self.compact ? 48px : 26px;
+                            vertical-stretch: 0;
+
+                            Caption {
+                                x: 0px;
+                                y: parent.compact ? 0px : (parent.height - self.height) / 2;
+                                height: 16px;
+                                width: parent.compact ? parent.width : max(0px, zoom.x - 6px);
+                                text: "\{root.preview-image.width} × \{root.preview-image.height} пикс.";
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            zoom := HorizontalLayout {
+                                x: parent.compact ? 0px : parent.width - self.width;
+                                y: parent.height - self.height;
+                                width: 122px;
+                                height: 26px;
+                                spacing: 4px;
+                                ActionButton {
+                                    width: 70px;
+                                    label: "Вписать";
+                                    active: !root.actual-size;
+                                    accessible-checkable: true;
+                                    accessible-checked: self.active;
+                                    clicked => { root.set-image-scale(false); }
+                                }
+                                ActionButton {
+                                    label: "100%";
+                                    active: root.actual-size;
+                                    accessible-checkable: true;
+                                    accessible-checked: self.active;
+                                    clicked => { root.set-image-scale(true); }
+                                }
+                            }
+                        }
 
                         Rectangle {
                             vertical-stretch: 1;
                             preview := ListView {
+                                visible: !root.has-picture;
                                 horizontal-scrollbar-policy: always-off;
                                 for block in root.preview-blocks: Rectangle {
                                     height: max(body.font-size, body.preferred-height);
@@ -534,6 +631,31 @@ export component ClipboardWindow inherits Window {
                                         color: Theme.text;
                                         font-family: Theme.mono;
                                         wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                visible: root.has-picture;
+                                background: Theme.image-background;
+                                border-radius: Theme.icon-corner;
+                                clip: true;
+
+                                image-scroll := ScrollView {
+                                    horizontal-scrollbar-policy: root.actual-size ? as-needed : always-off;
+                                    vertical-scrollbar-policy: root.actual-size ? as-needed : always-off;
+                                    mouse-drag-pan-enabled: root.actual-size;
+                                    content-width: max(self.visible-width, picture.width);
+                                    content-height: max(self.visible-height, picture.height);
+
+                                    picture := Image {
+                                        // At 100%, source pixels map to physical output pixels.
+                                        width: root.actual-size ? root.preview-image.width * 1phx : image-scroll.visible-width;
+                                        height: root.actual-size ? root.preview-image.height * 1phx : image-scroll.visible-height;
+                                        x: max(0px, (image-scroll.visible-width - self.width) / 2);
+                                        y: max(0px, (image-scroll.visible-height - self.height) / 2);
+                                        source: root.preview-image;
+                                        image-fit: contain;
+                                        accessible-label: "Предпросмотр изображения";
                                     }
                                 }
                             }
