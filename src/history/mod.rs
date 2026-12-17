@@ -4,6 +4,7 @@ pub struct Entry {
     pub id: i64,
     pub text: Arc<str>,
     pub copied_at: i64,
+    pub pinned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub struct History {
     entries: Vec<Entry>,
     visible: Vec<usize>,
     query: String,
+    pinned_only: bool,
     recent_id: Option<i64>,
     selected: Option<Selection>,
 }
@@ -29,18 +31,19 @@ impl History {
         self.update_visible(selection);
     }
 
-    pub fn filter(&mut self, query: &str) -> bool {
+    pub fn filter(&mut self, query: &str, pinned_only: bool) -> bool {
         let query = query.trim().to_lowercase();
-        if self.query == query {
+        if self.query == query && self.pinned_only == pinned_only {
             return false;
         }
         let selection = self.selection_id();
         self.query = query;
+        self.pinned_only = pinned_only;
         self.update_visible(selection);
         true
     }
 
-    pub fn is_filtered(&self) -> bool {
+    pub fn has_query(&self) -> bool {
         !self.query.is_empty()
     }
 
@@ -49,7 +52,7 @@ impl History {
             .entries
             .iter()
             .enumerate()
-            .filter_map(|(index, entry)| matches_query(&entry.text, &self.query).then_some(index))
+            .filter_map(|(index, entry)| self.matches_filter(entry).then_some(index))
             .collect();
         self.restore_selection(selection);
     }
@@ -59,7 +62,7 @@ impl History {
         for index in &mut self.visible {
             *index += 1;
         }
-        if !matches_query(&self.entries[0].text, &self.query) {
+        if !self.matches_filter(&self.entries[0]) {
             return None;
         }
         self.visible.insert(0, 0);
@@ -126,6 +129,34 @@ impl History {
         self.entries[index].copied_at = copied_at;
         let visible = self.visible.binary_search(&index).ok()?;
         Some((visible, &self.entries[index]))
+    }
+
+    pub fn set_pinned(&mut self, id: i64, pinned: bool) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        let selection = self.selection_id();
+        self.entries[index].pinned = pinned;
+        if self.pinned_only {
+            match self.visible.binary_search(&index) {
+                Ok(visible) if !pinned => {
+                    self.visible.remove(visible);
+                }
+                Err(visible) if self.matches_filter(&self.entries[index]) => {
+                    self.visible.insert(visible, index);
+                }
+                _ => {}
+            }
+            self.restore_selection(selection);
+        }
+    }
+
+    fn matches_filter(&self, entry: &Entry) -> bool {
+        (!self.pinned_only || entry.pinned) && matches_query(&entry.text, &self.query)
+    }
+
+    pub fn visible_entry(&self, index: usize) -> Option<&Entry> {
+        self.visible.get(index).map(|&index| &self.entries[index])
     }
 
     pub fn visible_entries(&self) -> impl Iterator<Item = &Entry> {
@@ -311,14 +342,14 @@ mod tests {
         );
         history.select(2);
 
-        assert!(history.filter("  привет "));
+        assert!(history.filter("  привет ", false));
         assert_eq!(visible_ids(&history), [3, 1]);
         assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
-        assert!(!history.filter("ПРИВЕТ"));
-        assert!(history.filter("из конца"));
+        assert!(!history.filter("ПРИВЕТ", false));
+        assert!(history.filter("из конца", false));
         assert_eq!(visible_ids(&history), [3]);
         assert!(history.selection().is_none());
-        assert!(history.filter(""));
+        assert!(history.filter("", false));
         assert_eq!(visible_ids(&history), [3, 2, 1]);
         assert!(history.selection().is_none());
     }
@@ -335,7 +366,7 @@ mod tests {
             ],
             Some(3),
         );
-        history.filter("a");
+        history.filter("a", false);
         history.select(1);
         assert_eq!(selection(&history), Some((Selection::Row(1), 2)));
 
@@ -351,7 +382,7 @@ mod tests {
         assert!(history.remove(5).is_none());
         assert_eq!(history.delete(1), Some(2));
         assert_eq!(selection(&history), Some((Selection::Row(1), 4)));
-        history.filter("");
+        history.filter("", false);
         assert_eq!(visible_ids(&history), [6, 4, 3]);
     }
 
@@ -359,7 +390,7 @@ mod tests {
     fn filtered_snapshot_conserves_selection_and_recent_stays_independent() {
         let mut history = History::default();
         history.replace(vec![entry(2, "hello"), entry(1, "recent")], Some(1));
-        history.filter("hello");
+        history.filter("hello", false);
         history.move_selection(-1);
         assert_eq!(selection(&history), Some((Selection::Recent, 1)));
         history.move_selection(1);
@@ -382,6 +413,41 @@ mod tests {
         assert_eq!(selection(&history), Some((Selection::Row(0), 3)));
     }
 
+    #[test]
+    fn pinned_filter_preserves_query_order_and_selection_of_visible_rows() {
+        let mut history = History::default();
+        history.replace(
+            vec![
+                entry(5, "Новый Привет"),
+                entry(4, "Привет"),
+                entry(3, "Пока"),
+                entry(2, "Старый ПРИВЕТ"),
+                entry(1, "Привет"),
+            ],
+            Some(5),
+        );
+        for id in [4, 3, 2] {
+            history.set_pinned(id, true);
+        }
+        history.filter("привет", false);
+        history.select(2);
+        assert!(history.filter("привет", true));
+        assert_eq!(visible_ids(&history), [4, 2]);
+        assert_eq!(selection(&history), Some((Selection::Row(1), 2)));
+        assert_eq!(history.recent().unwrap().id, 5);
+        assert!(history.prepend(entry(6, "Привет снова")).is_none());
+        history.set_pinned(1, true);
+        assert_eq!(visible_ids(&history), [4, 2, 1]);
+        history.set_pinned(2, false);
+        assert_eq!(visible_ids(&history), [4, 1]);
+        assert!(history.selection().is_none());
+        history.move_selection(1);
+        assert_eq!(selection(&history), Some((Selection::Row(0), 4)));
+        assert!(history.filter("привет", false));
+        assert_eq!(visible_ids(&history), [6, 5, 4, 2, 1]);
+        assert_eq!(selection(&history), Some((Selection::Row(2), 4)));
+    }
+
     fn visible_ids(history: &History) -> Vec<i64> {
         history.visible_entries().map(|entry| entry.id).collect()
     }
@@ -391,6 +457,7 @@ mod tests {
             id,
             text: text.into(),
             copied_at: 0,
+            pinned: false,
         }
     }
 

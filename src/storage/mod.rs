@@ -33,6 +33,7 @@ diesel::table! {
         added_at -> BigInt,
         copied_at -> BigInt,
         byte_size -> BigInt,
+        pinned -> Bool,
     }
 }
 
@@ -59,6 +60,7 @@ pub struct Change {
     pub pruned: Vec<i64>,
     pub deleted: Option<i64>,
     pub copied: Option<(i64, i64)>,
+    pub pinned: Option<(i64, bool)>,
     pub recent_id: Option<i64>,
 }
 
@@ -69,7 +71,11 @@ enum Request {
         initial: bool,
     },
     Copied(i64, i64),
-    Delete(i64),
+    TogglePin(i64),
+    Delete {
+        id: i64,
+        confirmed: bool,
+    },
     Shutdown,
 }
 
@@ -89,8 +95,12 @@ impl Recorder {
         let _ = self.0.send(Request::Copied(id, now()));
     }
 
-    pub fn delete(&self, id: i64) {
-        let _ = self.0.send(Request::Delete(id));
+    pub fn toggle_pin(&self, id: i64) {
+        let _ = self.0.send(Request::TogglePin(id));
+    }
+
+    pub fn delete(&self, id: i64, confirmed: bool) {
+        let _ = self.0.send(Request::Delete { id, confirmed });
     }
 }
 
@@ -143,7 +153,8 @@ fn run(requests: Receiver<Request>, notify: &impl Fn(Event)) -> StorageResult<()
                 initial,
             }) => store.record(text, time, initial),
             Ok(Request::Copied(id, time)) => store.touch(id, time),
-            Ok(Request::Delete(id)) => store.delete(id),
+            Ok(Request::TogglePin(id)) => store.toggle_pin(id),
+            Ok(Request::Delete { id, confirmed }) => store.delete(id, confirmed),
             Err(RecvTimeoutError::Timeout) => Ok(None),
         };
         let change = match result {
@@ -241,17 +252,18 @@ impl Store {
         self.db.transaction(|db| {
             let recent_id = recent_id(db)?;
             let entries = text_history
-                .select((id, contents, copied_at))
+                .select((id, contents, copied_at, pinned))
                 .order(id.desc())
-                .load_iter::<(i64, Vec<u8>, i64), _>(db)?
+                .load_iter::<(i64, Vec<u8>, i64, bool), _>(db)?
                 .map(|row| {
-                    let (entry_id, bytes, copy_time) = row?;
+                    let (entry_id, bytes, copy_time, is_pinned) = row?;
                     let text = String::from_utf8(bytes)
                         .map_err(|_| io::Error::other("Invalid UTF-8 in the history database"))?;
                     Ok(Entry {
                         id: entry_id,
                         text: text.into(),
                         copied_at: copy_time,
+                        pinned: is_pinned,
                     })
                 })
                 .collect::<StorageResult<_>>()?;
@@ -302,6 +314,7 @@ impl Store {
                 id: entry_id,
                 text,
                 copied_at: time,
+                pinned: false,
             });
             let recent_id = added.as_ref().map(|entry| entry.id);
             Ok(Some(Change {
@@ -309,6 +322,7 @@ impl Store {
                 pruned: removed,
                 deleted: None,
                 copied: None,
+                pinned: None,
                 recent_id,
             }))
         })
@@ -319,10 +333,44 @@ impl Store {
             .immediate_transaction(|db| record_copy(db, entry_id, time))
     }
 
-    fn delete(&mut self, entry_id: i64) -> QueryResult<Option<Change>> {
+    fn toggle_pin(&mut self, entry_id: i64) -> QueryResult<Option<Change>> {
+        use self::text_history::dsl::*;
+        let limits = self.limits;
+        self.db.immediate_transaction(|db| {
+            let Some(is_pinned) = diesel::update(text_history.find(entry_id))
+                .set(pinned.eq(diesel::dsl::not(pinned)))
+                .returning(pinned)
+                .get_result::<bool>(db)
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let removed = if is_pinned {
+                Vec::new()
+            } else {
+                prune(db, limits)?
+            };
+            Ok(Some(Change {
+                added: None,
+                pinned: (!removed.contains(&entry_id)).then_some((entry_id, is_pinned)),
+                pruned: removed,
+                deleted: None,
+                copied: None,
+                recent_id: recent_id(db)?,
+            }))
+        })
+    }
+
+    fn delete(&mut self, entry_id: i64, confirmed: bool) -> QueryResult<Option<Change>> {
         use self::text_history::dsl::*;
         self.db.immediate_transaction(|db| {
-            let deleted = diesel::delete(text_history.find(entry_id)).execute(db)?;
+            // Recheck the stored flag in case another session pinned the entry.
+            let entry = text_history.find(entry_id);
+            let deleted = if confirmed {
+                diesel::delete(entry).execute(db)?
+            } else {
+                diesel::delete(entry.filter(pinned.eq(false))).execute(db)?
+            };
             if deleted == 0 {
                 return Ok(None);
             }
@@ -331,6 +379,7 @@ impl Store {
                 pruned: Vec::new(),
                 deleted: Some(entry_id),
                 copied: None,
+                pinned: None,
                 recent_id: recent_id(db)?,
             }))
         })
@@ -365,6 +414,7 @@ fn record_copy(db: &mut SqliteConnection, entry_id: i64, time: i64) -> QueryResu
         pruned: Vec::new(),
         deleted: None,
         copied: Some((entry_id, time)),
+        pinned: None,
         recent_id: Some(entry_id),
     }))
 }
@@ -372,6 +422,7 @@ fn record_copy(db: &mut SqliteConnection, entry_id: i64, time: i64) -> QueryResu
 fn prune(db: &mut SqliteConnection, limits: Limits) -> QueryResult<Vec<i64>> {
     use self::text_history::dsl::*;
     let entries = text_history
+        .filter(pinned.eq(false))
         .select((id, byte_size))
         .order((added_at.asc(), id.asc()))
         .load::<(i64, i64)>(db)?;
@@ -411,6 +462,7 @@ mod tests {
             let mut store = Store::open(&path, LIMITS).unwrap();
             store.db.revert_last_migration(MIGRATIONS).unwrap();
             store.db.revert_last_migration(MIGRATIONS).unwrap();
+            store.db.revert_last_migration(MIGRATIONS).unwrap();
             for (entry_id, value, added, copied) in [
                 (1_i64, text, 10_i64, 50_i64),
                 (2, "B", 20, 20),
@@ -444,6 +496,7 @@ mod tests {
             ["C", "B", text]
         );
         assert_eq!(entries[2].id, 1);
+        assert!(entries.iter().all(|entry| !entry.pinned));
         assert_eq!(snapshot.recent_id, Some(1));
         let dates = text_history
             .find(1_i64)
@@ -494,6 +547,7 @@ mod tests {
         assert_eq!(copied.copied, Some((new_id, 50)));
 
         // Downgrading would reintroduce the old uniqueness rule. Keep all rows on failure.
+        store.db.revert_last_migration(MIGRATIONS).unwrap();
         store.db.revert_last_migration(MIGRATIONS).unwrap();
         assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
         drop(store);
@@ -584,6 +638,107 @@ mod tests {
     }
 
     #[test]
+    fn pins_survive_restart_and_require_confirmation_to_delete() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data/history.db");
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        let a = store
+            .record("A".into(), 10, false)
+            .unwrap()
+            .unwrap()
+            .added
+            .unwrap();
+        let b = store
+            .record("B".into(), 20, false)
+            .unwrap()
+            .unwrap()
+            .added
+            .unwrap();
+        assert_eq!(
+            store.toggle_pin(a.id).unwrap().unwrap().pinned,
+            Some((a.id, true))
+        );
+        assert!(store.delete(a.id, false).unwrap().is_none());
+        drop(store);
+
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        let snapshot = store.load().unwrap();
+        assert_eq!(snapshot.recent_id, Some(b.id));
+        assert_eq!(
+            snapshot
+                .entries
+                .iter()
+                .map(|entry| (entry.id, entry.copied_at, entry.pinned))
+                .collect::<Vec<_>>(),
+            [(b.id, 20, false), (a.id, 10, true)]
+        );
+        store.toggle_pin(b.id).unwrap();
+        assert!(
+            store
+                .record("B".into(), 30, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .is_none()
+        );
+        assert!(store.load().unwrap().entries[0].pinned);
+        assert_eq!(
+            store.delete(a.id, true).unwrap().unwrap().deleted,
+            Some(a.id)
+        );
+        let snapshot = store.load().unwrap();
+        assert_eq!(snapshot.recent_id, Some(b.id));
+        assert_eq!(snapshot.entries.len(), 1);
+        assert!(snapshot.entries[0].pinned);
+    }
+
+    #[test]
+    fn pinned_entries_do_not_count_toward_either_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data/history.db");
+        let limits = Limits {
+            entries: 2,
+            bytes: 7,
+        };
+        let mut store = Store::open(&path, limits).unwrap();
+        let a = store
+            .record("123456".into(), 10, false)
+            .unwrap()
+            .unwrap()
+            .added
+            .unwrap();
+        store.toggle_pin(a.id).unwrap();
+        let b = store.record("1".into(), 20, false).unwrap().unwrap();
+        assert!(b.pruned.is_empty());
+        let b = b.added.unwrap();
+        let c = store.record("22".into(), 30, false).unwrap().unwrap();
+        assert!(c.pruned.is_empty());
+        let c = c.added.unwrap();
+        let d = store.record("333".into(), 40, false).unwrap().unwrap();
+        assert_eq!(d.pruned, [b.id]);
+        let d = d.added.unwrap();
+        let e = store.record("666666".into(), 50, false).unwrap().unwrap();
+        assert_eq!(e.pruned, [c.id, d.id]);
+        let e = e.added.unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path, limits).unwrap();
+        let snapshot = store.load().unwrap();
+        assert_eq!(
+            snapshot
+                .entries
+                .iter()
+                .map(|entry| (entry.id, entry.pinned))
+                .collect::<Vec<_>>(),
+            [(e.id, false), (a.id, true)]
+        );
+        let unpinned = store.toggle_pin(a.id).unwrap().unwrap();
+        assert_eq!(unpinned.pruned, [a.id]);
+        assert!(unpinned.pinned.is_none());
+        assert_eq!(store.load().unwrap().entries.len(), 1);
+    }
+
+    #[test]
     fn deletion_clears_only_the_deleted_recent_and_remains_deleted_after_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
@@ -601,14 +756,14 @@ mod tests {
         let chosen = store.touch(ids[2], 40).unwrap().unwrap();
         assert_eq!(chosen.copied, Some((ids[2], 40)));
         assert_eq!(
-            store.delete(ids[1]).unwrap().unwrap().recent_id,
+            store.delete(ids[1], false).unwrap().unwrap().recent_id,
             Some(ids[2])
         );
         drop(store);
 
         let mut store = Store::open(&path, LIMITS).unwrap();
         assert_eq!(store.load().unwrap().recent_id, Some(ids[2]));
-        let deleted = store.delete(ids[2]).unwrap().unwrap();
+        let deleted = store.delete(ids[2], false).unwrap().unwrap();
         assert_eq!(deleted.deleted, Some(ids[2]));
         assert_eq!(deleted.recent_id, None);
         assert!(store.touch(ids[2], 45).unwrap().is_none());

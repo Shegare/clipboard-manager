@@ -42,12 +42,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         if let Some(window) = date_window.upgrade() {
             let history = date_history.borrow();
             let today = Local::now().date_naive();
-            date_rows.set_vec(
-                history
-                    .visible_entries()
-                    .map(|entry| row_item(entry, today))
-                    .collect::<Vec<_>>(),
-            );
+            refresh_rows(&date_rows, &history, today);
             show_recent(&window, &history, today);
         }
     });
@@ -113,6 +108,10 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     {
                         rows.set_row_data(index, row_item(entry, today));
                     }
+                    if let Some((id, pinned)) = change.pinned {
+                        history.set_pinned(id, pinned);
+                        refresh_rows(&rows, &history, today);
+                    }
                     history.set_recent(change.recent_id);
                     show_recent(&window, &history, today);
                     show_selection(&window, &history, &event_preview);
@@ -152,14 +151,16 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let search_window = window.as_weak();
     let search_history = history.clone();
     let search_preview = preview.clone();
-    window.on_search_changed(move |query| {
+    window.on_filter_changed(move |query, pinned_only| {
         let Some(window) = search_window.upgrade() else {
             return;
         };
-        let changed = search_history.borrow_mut().filter(query.as_str());
+        let changed = search_history
+            .borrow_mut()
+            .filter(query.as_str(), pinned_only);
         if changed {
             let history = search_history.borrow();
-            window.set_is_filtered(history.is_filtered());
+            window.set_has_query(history.has_query());
             window.invoke_refresh_dates();
             show_selection(&window, &history, &search_preview);
             if matches!(history.selection(), Some((Selection::Row(_), _))) {
@@ -193,15 +194,48 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         notify(Event::History(storage::Event::Unavailable));
     }
     let recorder = storage.as_ref().ok().map(storage::Worker::recorder);
+    let pin_history = history.clone();
+    let pin_recorder = recorder.clone();
+    window.on_toggle_pin(move |index| {
+        if let Some(recorder) = &pin_recorder
+            && let Ok(index) = usize::try_from(index)
+            && let Some(entry) = pin_history.borrow().visible_entry(index)
+        {
+            recorder.toggle_pin(entry.id);
+        }
+    });
+
+    let pending_deletion = Rc::new(Cell::new(None));
     let delete_history = history.clone();
     let delete_recorder = recorder.clone();
+    let delete_window = window.as_weak();
+    let delete_target = pending_deletion.clone();
     window.on_delete_selection(move || {
         if let Some(recorder) = &delete_recorder
             && let Some((_, entry)) = delete_history.borrow().selection()
+            && let Some(window) = delete_window.upgrade()
         {
-            recorder.delete(entry.id);
+            if entry.pinned {
+                delete_target.set(Some(entry.id));
+                window.invoke_open_delete_prompt(summarize(&entry.text));
+            } else {
+                recorder.delete(entry.id, false);
+            }
         }
     });
+    let confirm_window = window.as_weak();
+    let confirm_recorder = recorder.clone();
+    window.on_finish_deletion(move |confirmed| {
+        if let Some(id) = pending_deletion.take()
+            && let Some(window) = confirm_window.upgrade()
+        {
+            window.invoke_close_delete_prompt();
+            if confirmed && let Some(recorder) = &confirm_recorder {
+                recorder.delete(id, true);
+            }
+        }
+    });
+
     let clipboard = clipboard::start(move |event| match event {
         clipboard::Event::Captured { text, initial } => {
             if let Some(recorder) = &recorder {
@@ -440,7 +474,7 @@ fn show(
 ) -> Result<(), PlatformError> {
     if !window.window().is_visible() {
         history.borrow_mut().clear_selection();
-        window.invoke_clear_search();
+        window.invoke_clear_filter();
         window.set_selected_index(-1);
         window.set_recent_selected(false);
         preview.select(window, None);
@@ -464,6 +498,7 @@ fn hide(
 ) -> Result<(), PlatformError> {
     pending.set(None);
     window.hide()?;
+    window.invoke_finish_deletion(false);
     preview.select(window, None);
     let _ = tray_visibility.send(false);
     Ok(())
@@ -503,6 +538,15 @@ fn show_recent(window: &ClipboardWindow, history: &History, today: NaiveDate) {
     );
 }
 
+fn refresh_rows(rows: &VecModel<HistoryItem>, history: &History, today: NaiveDate) {
+    rows.set_vec(
+        history
+            .visible_entries()
+            .map(|entry| row_item(entry, today))
+            .collect::<Vec<_>>(),
+    );
+}
+
 fn row_item(entry: &Entry, today: NaiveDate) -> HistoryItem {
     let copied_time = DateTime::from_timestamp_millis(entry.copied_at)
         .map(|date| format_copy_time(date.with_timezone(&Local).naive_local(), today))
@@ -510,6 +554,7 @@ fn row_item(entry: &Entry, today: NaiveDate) -> HistoryItem {
     HistoryItem {
         summary: summarize(&entry.text),
         copied_time: copied_time.into(),
+        pinned: entry.pinned,
     }
 }
 
