@@ -1,3 +1,5 @@
+pub mod paste;
+
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fs::File;
@@ -10,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use calloop::channel::{self, Channel, Sender};
 use calloop::generic::Generic;
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -25,8 +28,14 @@ use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_offer_v1::{self as offer, ExtDataControlOfferV1},
     ext_data_control_source_v1::{self as source, ExtDataControlSourceV1},
 };
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+};
 
 use crate::storage::MAX_TEXT_BYTES;
+
+use self::paste::{Attempt, Focus, Keyboard};
 
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 const MAX_PENDING_READS: usize = 16;
@@ -58,6 +67,11 @@ pub struct CopyRequest {
     pub hide_request: Option<u64>,
 }
 
+pub enum Command {
+    Copy(CopyRequest),
+    Paste(Attempt),
+}
+
 enum WaylandSync {
     InitialSelection,
     Copied {
@@ -66,7 +80,7 @@ enum WaylandSync {
     },
 }
 
-pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<CopyRequest>> {
+pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<Command>> {
     let (sender, commands) = channel::channel();
     thread::Builder::new()
         .name("wayland-clipboard".into())
@@ -80,7 +94,7 @@ pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<CopyR
     Ok(sender)
 }
 
-fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<dyn Error>> {
+fn run(commands: Channel<Command>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<dyn Error>> {
     let connection = match Connection::connect_to_env() {
         Ok(connection) => connection,
         Err(error) => {
@@ -101,6 +115,18 @@ fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), 
     };
     let seat: WlSeat = globals.bind(&queue_handle, 1..=1, ())?;
     let device = manager.get_data_device(&seat, &queue_handle, ());
+    let keyboard = if std::env::var_os("NIRI_SOCKET").is_some() {
+        globals
+            .bind::<ZwpVirtualKeyboardManagerV1, _, _>(&queue_handle, 1..=1, ())
+            .map_err(io::Error::other)
+            .and_then(|manager| Keyboard::new(manager, seat, &connection))
+            .inspect_err(|error| {
+                eprintln!("clipboard-manager: Automatic paste is unavailable: {error}")
+            })
+            .ok()
+    } else {
+        None
+    };
 
     let mut event_loop = EventLoop::try_new()?;
     let handle = event_loop.handle();
@@ -108,8 +134,9 @@ fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), 
     display.sync(&queue_handle, WaylandSync::InitialSelection);
     WaylandSource::new(connection, queue).insert(handle.clone())?;
     handle.insert_source(commands, move |command, (), state| match command {
-        channel::Event::Msg(copy) => {
-            state.publish(copy.text);
+        channel::Event::Msg(Command::Copy(copy)) => {
+            let source = state.publish(copy.text);
+            state.pending_paste = copy.hide_request.map(|id| (id, source));
             if let Some(entry_id) = copy.entry_id {
                 display.sync(
                     &state.queue_handle,
@@ -120,6 +147,7 @@ fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), 
                 );
             }
         }
+        channel::Event::Msg(Command::Paste(attempt)) => state.schedule_paste(attempt),
         channel::Event::Closed => state.stopped = true,
     })?;
     let mut state = State {
@@ -135,6 +163,8 @@ fn run(commands: Channel<CopyRequest>, notify: Rc<dyn Fn(Event)>) -> Result<(), 
         backup: None,
         selection_empty: false,
         stopped: false,
+        keyboard,
+        pending_paste: None,
     };
 
     while !state.stopped {
@@ -175,19 +205,60 @@ struct State {
     backup: Option<Arc<str>>,
     selection_empty: bool,
     stopped: bool,
+    keyboard: Option<Keyboard>,
+    pending_paste: Option<(u64, ExtDataControlSourceV1)>,
 }
 
 impl State {
-    fn publish(&mut self, text: Arc<str>) {
+    fn publish(&mut self, text: Arc<str>) -> ExtDataControlSourceV1 {
         self.generation += 1;
         self.backup = None;
         self.selection_empty = false;
+        self.pending_paste = None;
         let source = self.manager.create_data_source(&self.queue_handle, text);
         for mime in TEXT_MIMES {
             source.offer(mime.into());
         }
         source.offer(self.own_mime.clone());
         self.device.set_selection(Some(&source));
+        source
+    }
+
+    fn schedule_paste(&self, attempt: Attempt) {
+        if self.keyboard.is_none() {
+            return;
+        }
+        let result = self
+            .handle
+            .insert_source(Timer::immediate(), move |_, (), state| {
+                if state.stopped
+                    || !matches!(&state.pending_paste, Some((id, _)) if *id == attempt.copy_id)
+                {
+                    return TimeoutAction::Drop;
+                }
+                let Some(keyboard) = &state.keyboard else {
+                    return TimeoutAction::Drop;
+                };
+                match keyboard.paste(&attempt, &state.queue_handle) {
+                    Ok(Focus::Restoring) => {
+                        return TimeoutAction::ToDuration(Duration::from_millis(8));
+                    }
+                    Ok(Focus::Changed) => {
+                        eprintln!(
+                            "clipboard-manager: Skipped automatic paste because the focus changed."
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("clipboard-manager: Automatic paste was skipped: {error}")
+                    }
+                    Ok(Focus::Target) => {}
+                }
+                state.pending_paste = None;
+                TimeoutAction::Drop
+            });
+        if let Err(error) = result {
+            eprintln!("clipboard-manager: Failed to schedule automatic paste: {error}");
+        }
     }
 
     fn read_offer(&mut self, offer: &ExtDataControlOfferV1) {
@@ -405,7 +476,12 @@ impl Dispatch<ExtDataControlSourceV1, Arc<str>> for State {
                     (state.notify)(Event::Unavailable(Failure::Transfer));
                 }
             }
-            source::Event::Cancelled => source.destroy(),
+            source::Event::Cancelled => {
+                if matches!(&state.pending_paste, Some((_, pending)) if pending == source) {
+                    state.pending_paste = None;
+                }
+                source.destroy();
+            }
             _ => {}
         }
     }
@@ -413,6 +489,8 @@ impl Dispatch<ExtDataControlSourceV1, Arc<str>> for State {
 
 delegate_noop!(State: ignore ExtDataControlManagerV1);
 delegate_noop!(State: ignore WlSeat);
+delegate_noop!(State: ignore ZwpVirtualKeyboardManagerV1);
+delegate_noop!(State: ignore ZwpVirtualKeyboardV1);
 
 impl Dispatch<wl_callback::WlCallback, WaylandSync> for State {
     fn event(

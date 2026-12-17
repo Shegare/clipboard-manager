@@ -569,11 +569,15 @@ dependencies = [
  "ksni",
  "percent-encoding",
  "rustix 1.1.6",
+ "serde",
+ "serde_json",
  "slint",
  "slint-build",
  "tempfile",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-misc",
+ "xkbcommon",
 ]
 
 [[package]]

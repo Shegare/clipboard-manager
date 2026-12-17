@@ -11,6 +11,7 @@ use slint::{
     VecModel,
 };
 
+use crate::clipboard::paste::{self, Target};
 use crate::clipboard::{self, CopyRequest, Failure};
 use crate::history::{Entry, History, Selection};
 use crate::ipc::{Command, Reply, Server};
@@ -29,9 +30,10 @@ enum Event {
 
 pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let window = ClipboardWindow::new()?;
-    slint::set_xdg_app_id("clipboard-manager")?;
+    slint::set_xdg_app_id(paste::APP_ID)?;
     let history = Rc::new(RefCell::new(History::default()));
     let pending = Rc::new(Cell::new(None));
+    let paste_target = Rc::new(Cell::new(None::<Target>));
     let rows = Rc::new(VecModel::default());
     window.set_entries(rows.clone().into());
     let (tray_visibility, visibility_changes) = mpsc::channel();
@@ -58,7 +60,39 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             let _ = event_window.upgrade_in_event_loop(|window| window.invoke_receive_events());
         }
     };
+    let notify_history = notify.clone();
+    let storage = storage::Worker::start(move |event| notify_history(Event::History(event)));
+    if let Err(error) = &storage {
+        eprintln!("clipboard-manager: Failed to start history storage: {error}");
+        notify(Event::History(storage::Event::Unavailable));
+    }
+    let recorder = storage.as_ref().ok().map(storage::Worker::recorder);
+    let clipboard_recorder = recorder.clone();
     let notify_preview = notify.clone();
+    let clipboard = clipboard::start(move |event| match event {
+        clipboard::Event::Captured { text, initial } => {
+            if let Some(recorder) = &clipboard_recorder {
+                recorder.capture(text, initial);
+            }
+        }
+        clipboard::Event::Confirmed {
+            entry_id,
+            hide_request,
+        } => {
+            if let Some(recorder) = &clipboard_recorder {
+                recorder.copied(entry_id);
+            }
+            if let Some(id) = hide_request {
+                notify(Event::Copied(id));
+            }
+        }
+        clipboard::Event::Unavailable(failure) => notify(Event::ClipboardUnavailable(failure)),
+    });
+    if let Err(error) = &clipboard {
+        eprintln!("clipboard-manager: Failed to start clipboard monitoring: {error}");
+        window.set_error_message("Не удалось запустить наблюдение за буфером обмена".into());
+    }
+
     let preview = Rc::new(
         Preview::start(move |ready| {
             notify_preview(Event::PreviewReady(ready));
@@ -68,6 +102,8 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         })?,
     );
     let event_preview = preview.clone();
+    let event_target = paste_target.clone();
+    let event_clipboard = clipboard.as_ref().ok().cloned();
     window.on_receive_events(move || {
         let Some(window) = weak_window.upgrade() else {
             return;
@@ -136,10 +172,18 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     window.set_error_message(message.into());
                 }
                 Event::Copied(id) if event_pending.get() == Some(id) => {
+                    let paste = event_target.take().and_then(|target| target.confirm(id));
                     if let Err(error) =
                         hide(&window, &event_pending, &event_visibility, &event_preview)
                     {
                         show_window_error(&window, &error);
+                    } else if let Some(paste) = paste
+                        && let Some(sender) = &event_clipboard
+                        && sender.send(clipboard::Command::Paste(paste)).is_err()
+                    {
+                        eprintln!(
+                            "clipboard-manager: Clipboard service stopped before automatic paste."
+                        );
                     }
                 }
                 Event::Copied(_) => {}
@@ -187,13 +231,6 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         false
     });
 
-    let notify_history = notify.clone();
-    let storage = storage::Worker::start(move |event| notify_history(Event::History(event)));
-    if let Err(error) = &storage {
-        eprintln!("clipboard-manager: Failed to start history storage: {error}");
-        notify(Event::History(storage::Event::Unavailable));
-    }
-    let recorder = storage.as_ref().ok().map(storage::Worker::recorder);
     let pin_history = history.clone();
     let pin_recorder = recorder.clone();
     window.on_toggle_pin(move |index| {
@@ -236,30 +273,6 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         }
     });
 
-    let clipboard = clipboard::start(move |event| match event {
-        clipboard::Event::Captured { text, initial } => {
-            if let Some(recorder) = &recorder {
-                recorder.capture(text, initial);
-            }
-        }
-        clipboard::Event::Confirmed {
-            entry_id,
-            hide_request,
-        } => {
-            if let Some(recorder) = &recorder {
-                recorder.copied(entry_id);
-            }
-            if let Some(id) = hide_request {
-                notify(Event::Copied(id));
-            }
-        }
-        clipboard::Event::Unavailable(failure) => notify(Event::ClipboardUnavailable(failure)),
-    });
-    if let Err(error) = &clipboard {
-        eprintln!("clipboard-manager: Failed to start clipboard monitoring: {error}");
-        window.set_error_message("Не удалось запустить наблюдение за буфером обмена".into());
-    }
-
     let query_clipboard = clipboard.as_ref().ok().cloned();
     let query_window = window.as_weak();
     window.on_copy_query_selection(move |query, anchor, focus| {
@@ -276,7 +289,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             };
             if query_clipboard
                 .as_ref()
-                .is_some_and(|sender| sender.send(request).is_ok())
+                .is_some_and(|sender| sender.send(clipboard::Command::Copy(request)).is_ok())
             {
                 window.set_error_message(SharedString::default());
             } else {
@@ -309,7 +322,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             };
             if clipboard
                 .as_ref()
-                .is_ok_and(|sender| sender.send(request).is_ok())
+                .is_ok_and(|sender| sender.send(clipboard::Command::Copy(request)).is_ok())
             {
                 copy_pending.set(hide_request);
                 window.set_error_message(SharedString::default());
@@ -386,7 +399,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     });
 
     if initial_show {
-        show(&window, &history, &tray_visibility, &preview)?;
+        show(&window, &history, &tray_visibility, &preview, &paste_target)?;
     }
     let quit_reply = Rc::new(Cell::new(None));
     let dispatch = connect_commands(
@@ -396,6 +409,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         tray_visibility,
         preview,
         quit_reply.clone(),
+        paste_target,
     );
     let ipc_dispatch = dispatch.clone();
     server.start(move |command, reply| ipc_dispatch(command, Some(reply)))?;
@@ -422,6 +436,7 @@ fn connect_commands(
     tray_visibility: Sender<bool>,
     preview: Rc<Preview>,
     quit_reply: Rc<Cell<Option<Reply>>>,
+    paste_target: Rc<Cell<Option<Target>>>,
 ) -> impl Fn(Command, Option<Reply>) + Clone + Send + 'static {
     let window_weak = window.as_weak();
     let (commands, receiver) = mpsc::channel::<(Command, Option<Reply>)>();
@@ -435,7 +450,7 @@ fn connect_commands(
                     hide(&window, &pending, &tray_visibility, &preview)
                 }
                 Command::Show | Command::Toggle => {
-                    show(&window, &history, &tray_visibility, &preview)
+                    show(&window, &history, &tray_visibility, &preview, &paste_target)
                 }
                 Command::Hide => hide(&window, &pending, &tray_visibility, &preview),
                 Command::Daemon => Ok(()),
@@ -471,6 +486,7 @@ fn show(
     history: &RefCell<History>,
     tray_visibility: &Sender<bool>,
     preview: &Preview,
+    paste_target: &Cell<Option<Target>>,
 ) -> Result<(), PlatformError> {
     if !window.window().is_visible() {
         history.borrow_mut().clear_selection();
@@ -484,6 +500,7 @@ fn show(
         ));
         window.invoke_refresh_dates();
         window.invoke_reset_view();
+        paste_target.set(Target::capture());
         window.show()?;
         let _ = tray_visibility.send(true);
     }
