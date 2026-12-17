@@ -13,6 +13,7 @@ pub struct Entry {
 pub enum Content {
     Text(Arc<str>),
     Image(PathBuf),
+    Files(Arc<[PathBuf]>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

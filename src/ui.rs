@@ -172,6 +172,13 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     {
                         rows.set_row_data(index, row_item(entry, today));
                     }
+                    if let Some((id, _)) = change.copied
+                        && history.selection().is_some_and(|(_, entry)| {
+                            entry.id == id && matches!(entry.content, Content::Files(_))
+                        })
+                    {
+                        event_preview.refresh_selection();
+                    }
                     if let Some((id, pinned)) = change.pinned {
                         history.set_pinned(id, pinned);
                         refresh_rows(&rows, &history, today);
@@ -203,6 +210,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                         Failure::MonitoringStopped => "Наблюдение за буфером обмена завершено",
                         Failure::Transfer => "Не удалось передать данные из буфера обмена",
                         Failure::ImageUnavailable => "Не удалось прочитать сохранённое изображение",
+                        Failure::FileUnavailable => "Файл недоступен",
                     };
                     window.set_error_message(message.into());
                 }
@@ -626,9 +634,10 @@ fn row_item(entry: &Entry, today: NaiveDate) -> HistoryItem {
         summary: entry_summary(entry),
         copied_time: copied_time.into(),
         pinned: entry.pinned,
+        file_group: matches!(entry.content, Content::Files(_)),
         image_key: match &entry.content {
-            Content::Text(_) => SharedString::default(),
             Content::Image(_) => entry.id.to_string().into(),
+            _ => SharedString::default(),
         },
     }
 }
@@ -637,6 +646,15 @@ fn entry_summary(entry: &Entry) -> SharedString {
     match &entry.content {
         Content::Text(text) => summarize(text),
         Content::Image(_) => "Изображение".into(),
+        Content::Files(paths) => match paths.as_ref() {
+            [path] => summarize(
+                &path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy(),
+            ),
+            group => format!("Группа файлов ({})", group.len()).into(),
+        },
     }
 }
 

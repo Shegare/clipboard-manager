@@ -18,7 +18,7 @@ use diesel::prelude::*;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
 
-use crate::clipboard::Payload;
+use crate::clipboard::{Payload, files};
 use crate::history::{Content, Entry, Reorder};
 
 use self::images::Images;
@@ -43,6 +43,7 @@ diesel::table! {
         pinned -> Bool,
         display_order -> BigInt,
         image_bytes -> Nullable<BigInt>,
+        is_file_group -> Bool,
     }
 }
 
@@ -169,6 +170,7 @@ fn run(requests: Receiver<Request>, notify: &impl Fn(Event)) -> StorageResult<()
             }) => match payload {
                 Payload::Text(text) => store.record(text, time, initial),
                 Payload::Png(png) => store.record_image(&png, time, initial),
+                Payload::Files(paths) => store.record_files(paths, time, initial),
             },
             Ok(Request::Copied(id, time)) => store.touch(id, time),
             Ok(Request::TogglePin(id)) => store.toggle_pin(id),
@@ -290,18 +292,32 @@ impl Store {
         self.db.transaction(|db| {
             let recent_id = recent_id(db)?;
             let entries = text_history
-                .select((id, contents, copied_at, pinned, image_bytes.is_not_null()))
+                .select((
+                    id,
+                    contents,
+                    copied_at,
+                    pinned,
+                    image_bytes.is_not_null(),
+                    is_file_group,
+                ))
                 .order(display_order.desc())
-                .load_iter::<(i64, Vec<u8>, i64, bool, bool), _>(db)?
+                .load_iter::<(i64, Vec<u8>, i64, bool, bool, bool), _>(db)?
                 .map(|row| {
-                    let (entry_id, bytes, copy_time, is_pinned, is_image) = row?;
+                    let (entry_id, bytes, copy_time, is_pinned, is_image, is_files) = row?;
                     let content = if is_image {
                         Content::Image(self.images.path(entry_id))
                     } else {
                         let text = String::from_utf8(bytes).map_err(|_| {
                             io::Error::other("Invalid UTF-8 in the history database")
                         })?;
-                        Content::Text(text.into())
+                        if is_files {
+                            let paths = files::decode(&text).ok_or_else(|| {
+                                io::Error::other("Invalid file group in the history database")
+                            })?;
+                            Content::Files(paths.into())
+                        } else {
+                            Content::Text(text.into())
+                        }
                     };
                     Ok(Entry {
                         id: entry_id,
@@ -341,7 +357,13 @@ impl Store {
         let limits = self.limits;
         self.update(|db, _| {
             let latest = text_history
-                .select((id, image_bytes.is_null().and(contents.eq(text.as_bytes()))))
+                .select((
+                    id,
+                    image_bytes
+                        .is_null()
+                        .and(is_file_group.eq(false))
+                        .and(contents.eq(text.as_bytes())),
+                ))
                 .order(id.desc())
                 .first::<(i64, bool)>(db)
                 .optional()?;
@@ -349,7 +371,7 @@ impl Store {
                 return Ok(record_copy(db, latest_id, time)?);
             }
 
-            let (entry_id, mut change) = append(db, text.as_bytes(), None, time, limits)?;
+            let (entry_id, mut change) = append(db, text.as_bytes(), None, false, time, limits)?;
             change.set_added(entry_id, Content::Text(text), time);
             Ok(Some(change))
         })
@@ -386,11 +408,41 @@ impl Store {
                 return Ok(record_copy(db, existing, time)?);
             }
             let (entry_id, mut change) =
-                append(db, &checksum, Some(png.len() as i64), time, limits)?;
+                append(db, &checksum, Some(png.len() as i64), false, time, limits)?;
             if change.recent_id.is_some() {
                 images.save(entry_id, png)?;
                 change.set_added(entry_id, Content::Image(images.path(entry_id)), time);
             }
+            Ok(Some(change))
+        })
+    }
+
+    fn record_files(
+        &mut self,
+        paths: Arc<[PathBuf]>,
+        time: i64,
+        initial: bool,
+    ) -> StorageResult<Option<Change>> {
+        use self::text_history::dsl::*;
+        if initial {
+            return Ok(None);
+        }
+        let uris = files::encode(&paths, "\n");
+        if uris.len() > MAX_TEXT_BYTES || uris.len() as i64 > self.limits.bytes {
+            return Ok(None);
+        }
+        let limits = self.limits;
+        self.update(|db, _| {
+            let existing = text_history
+                .filter(is_file_group.and(contents.eq(uris.as_bytes())))
+                .select(id)
+                .first::<i64>(db)
+                .optional()?;
+            if let Some(entry_id) = existing {
+                return Ok(record_copy(db, entry_id, time)?);
+            }
+            let (entry_id, mut change) = append(db, uris.as_bytes(), None, true, time, limits)?;
+            change.set_added(entry_id, Content::Files(paths), time);
             Ok(Some(change))
         })
     }
@@ -516,6 +568,7 @@ fn append(
     db: &mut SqliteConnection,
     data: &[u8],
     png_size: Option<i64>,
+    file_group: bool,
     time: i64,
     limits: Limits,
 ) -> QueryResult<(i64, Change)> {
@@ -524,6 +577,7 @@ fn append(
         .values((
             contents.eq(data),
             image_bytes.eq(png_size),
+            is_file_group.eq(file_group),
             added_at.eq(time),
             copied_at.eq(time),
         ))
@@ -624,6 +678,91 @@ mod tests {
     }
 
     #[test]
+    fn file_groups_migrate_and_deduplicate_by_ordered_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.db");
+        let paths: Arc<[PathBuf]> =
+            [PathBuf::from("/tmp/файл #.png"), PathBuf::from("/tmp/dir")].into();
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        store.record("старый текст".into(), 10, false).unwrap();
+        let image = png(&[10, 30, 50], ExtendedColorType::Rgb8);
+        store.record_image(&image, 20, false).unwrap();
+        store.toggle_pin(2).unwrap();
+        store.db.revert_last_migration(MIGRATIONS).unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        assert!(
+            store
+                .record_files(paths.clone(), 30, true)
+                .unwrap()
+                .is_none()
+        );
+        store.record_files(paths.clone(), 30, false).unwrap();
+        store.toggle_pin(3).unwrap();
+        store
+            .record(files::encode(&paths, "\n").into(), 40, false)
+            .unwrap();
+        let copied = store
+            .record_files(paths.clone(), 50, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied.copied, Some((3, 50)));
+        assert_eq!(copied.recent_id, Some(3));
+        let reversed: Arc<[PathBuf]> = paths.iter().rev().cloned().collect();
+        store.record_files(reversed.clone(), 60, false).unwrap();
+        assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
+        drop(store);
+
+        let snapshot = Store::open(&path, LIMITS).unwrap().load().unwrap();
+        let entries = snapshot.entries;
+        assert_eq!(snapshot.recent_id, Some(5));
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.id, entry.copied_at, entry.pinned))
+                .collect::<Vec<_>>(),
+            [
+                (5, 60, false),
+                (4, 40, false),
+                (3, 50, true),
+                (2, 20, true),
+                (1, 10, false)
+            ]
+        );
+        assert!(matches!(&entries[0].content, Content::Files(value) if value == &reversed));
+        assert_eq!(text_in(&entries[1]), files::encode(&paths, "\n"));
+        assert!(matches!(&entries[2].content, Content::Files(value) if value == &paths));
+        assert!(
+            matches!(&entries[3].content, Content::Image(file) if fs::read(file).unwrap() == image)
+        );
+        assert_eq!(text_in(&entries[4]), "старый текст");
+    }
+
+    #[test]
+    fn file_groups_count_only_paths_toward_the_history_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("video.mkv");
+        let large_size = 10 * 1024 * 1024 * 1024;
+        fs::File::create(&original)
+            .unwrap()
+            .set_len(large_size)
+            .unwrap();
+        let paths: Arc<[PathBuf]> = [original.clone()].into();
+        let limits = Limits {
+            entries: 1000,
+            bytes: files::encode(&paths, "\n").len() as i64,
+        };
+        let mut store = Store::open(&directory.path().join("history.db"), limits).unwrap();
+        store.record("text".into(), 10, false).unwrap();
+        let change = store.record_files(paths, 20, false).unwrap().unwrap();
+        assert_eq!(change.pruned, [1]);
+        assert_eq!(store.load().unwrap().entries.len(), 1);
+        store.delete(change.added.unwrap().id, false).unwrap();
+        assert_eq!(fs::metadata(original).unwrap().len(), large_size);
+    }
+
+    #[test]
     fn images_deduplicate_by_pixels_and_survive_restart_with_text() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
@@ -634,6 +773,7 @@ mod tests {
             .unwrap()
             .added
             .unwrap();
+        store.db.revert_last_migration(MIGRATIONS).unwrap();
         store.db.revert_last_migration(MIGRATIONS).unwrap();
         drop(store);
 
@@ -788,7 +928,7 @@ mod tests {
         let text = "  первая строка\n\tвторая\0строка  ";
         {
             let mut store = Store::open(&path, LIMITS).unwrap();
-            for _ in 0..5 {
+            for _ in 0..6 {
                 store.db.revert_last_migration(MIGRATIONS).unwrap();
             }
             for (entry_id, value, added, copied) in [
@@ -872,7 +1012,7 @@ mod tests {
         assert_eq!(copied.copied, Some((new_id, 50)));
 
         // Downgrading would reintroduce the old uniqueness rule. Keep all rows on failure.
-        for _ in 0..4 {
+        for _ in 0..5 {
             store.db.revert_last_migration(MIGRATIONS).unwrap();
         }
         assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
@@ -895,7 +1035,7 @@ mod tests {
     fn text_in(entry: &Entry) -> &str {
         match &entry.content {
             Content::Text(text) => text,
-            Content::Image(_) => panic!("expected text entry"),
+            _ => panic!("expected text entry"),
         }
     }
 
@@ -915,6 +1055,7 @@ mod tests {
         }
         store.toggle_pin(2).unwrap();
         store.toggle_pin(4).unwrap();
+        store.db.revert_last_migration(MIGRATIONS).unwrap();
         store.db.revert_last_migration(MIGRATIONS).unwrap();
         store.db.revert_last_migration(MIGRATIONS).unwrap();
         drop(store);

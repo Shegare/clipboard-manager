@@ -1,3 +1,4 @@
+pub mod files;
 pub mod paste;
 
 use std::collections::VecDeque;
@@ -5,6 +6,7 @@ use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -62,6 +64,7 @@ pub enum Failure {
     MonitoringStopped,
     Transfer,
     ImageUnavailable,
+    FileUnavailable,
 }
 
 pub struct CopyRequest {
@@ -74,15 +77,12 @@ pub struct CopyRequest {
 pub enum Payload {
     Text(Arc<str>),
     Png(Arc<Vec<u8>>),
+    Files(Arc<[PathBuf]>),
 }
 
-impl Payload {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Text(text) => text.as_bytes(),
-            Self::Png(png) => png,
-        }
-    }
+enum Received {
+    Data { payload: Payload, retain: bool },
+    WebLinks,
 }
 
 pub enum Command {
@@ -163,6 +163,14 @@ fn run(commands: Channel<Command>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<
                         return;
                     }
                 },
+                Content::Files(paths) => {
+                    if let Err(error) = files::check_access(&paths) {
+                        eprintln!("clipboard-manager: A clipboard file is unavailable: {error}");
+                        (state.notify)(Event::Unavailable(Failure::FileUnavailable));
+                        return;
+                    }
+                    Payload::Files(paths)
+                }
             };
             let source = state.publish(payload);
             state.pending_paste = copy.hide_request.map(|id| (id, source));
@@ -217,8 +225,14 @@ struct Capture {
     generation: u64,
     initial: bool,
     deadline: Instant,
-    transfer: Option<RegistrationToken>,
-    payload: Option<Payload>,
+    primary: ReadTransfer,
+    fallback: ReadTransfer,
+}
+
+#[derive(Default)]
+struct ReadTransfer {
+    token: Option<RegistrationToken>,
+    result: Option<Received>,
 }
 
 struct State {
@@ -247,6 +261,7 @@ impl State {
         let mimes: &[_] = match &payload {
             Payload::Text(_) => &TEXT_MIMES,
             Payload::Png(_) => &[PNG_MIME],
+            Payload::Files(_) => &files::MIMES,
         };
         let source = self.manager.create_data_source(&self.queue_handle, payload);
         for &mime in mimes {
@@ -298,9 +313,14 @@ impl State {
         self.generation += 1;
         self.backup = None;
         self.selection_empty = false;
-        let Some(mime) = offer.data::<Mutex<Vec<String>>>().and_then(|mimes| {
+        let Some((mime, fallback)) = offer.data::<Mutex<Vec<String>>>().and_then(|mimes| {
             let mimes = mimes.lock().ok()?;
-            choose_mime(&mimes, &self.own_mime).cloned()
+            let mime = choose_mime(&mimes, &self.own_mime)?;
+            let fallback = mime
+                .eq_ignore_ascii_case(files::URI_LIST)
+                .then(|| find_mime(&mimes, &TEXT_MIMES))
+                .flatten();
+            Some((mime.clone(), fallback.cloned()))
         }) else {
             return;
         };
@@ -310,13 +330,20 @@ impl State {
         {
             self.deliver(capture);
         }
-        if let Ok(transfer) = self.receive(offer, mime) {
+        if let Ok(primary) = self.receive(offer, mime, false) {
+            let fallback = fallback.and_then(|mime| self.receive(offer, mime, true).ok());
             self.captures.push_back(Capture {
                 generation: self.generation,
                 initial: self.receiving_initial_selection,
                 deadline: Instant::now() + READ_TIMEOUT,
-                transfer: Some(transfer),
-                payload: None,
+                primary: ReadTransfer {
+                    token: Some(primary),
+                    result: None,
+                },
+                fallback: ReadTransfer {
+                    token: fallback,
+                    result: None,
+                },
             });
         }
     }
@@ -325,11 +352,13 @@ impl State {
         &self,
         offer: &ExtDataControlOfferV1,
         mime: String,
+        fallback: bool,
     ) -> io::Result<RegistrationToken> {
         let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
         fcntl_setfl(&reader, OFlags::NONBLOCK)?;
         let generation = self.generation;
         let is_png = mime.eq_ignore_ascii_case(PNG_MIME);
+        let receive_mime = mime.clone();
         let max_bytes = if is_png {
             MAX_PNG_BYTES
         } else {
@@ -354,16 +383,14 @@ impl State {
                         .iter_mut()
                         .find(|c| c.generation == generation)
                     {
-                        capture.transfer = None;
+                        let transfer = if fallback {
+                            &mut capture.fallback
+                        } else {
+                            &mut capture.primary
+                        };
+                        transfer.token = None;
                         if read.is_ok() && bytes.len() <= max_bytes {
-                            let bytes = std::mem::take(&mut bytes);
-                            capture.payload = if is_png {
-                                Some(Payload::Png(Arc::new(bytes)))
-                            } else {
-                                String::from_utf8(bytes)
-                                    .ok()
-                                    .map(|text| Payload::Text(text.into()))
-                            };
+                            transfer.result = decode(&receive_mime, std::mem::take(&mut bytes));
                         }
                     }
                     Ok(PostAction::Remove)
@@ -377,11 +404,12 @@ impl State {
     fn deliver_captures(&mut self) {
         let now = Instant::now();
         // Different sources can finish out of order. Deliver the history in selection order.
-        while self
-            .captures
-            .front()
-            .is_some_and(|capture| capture.transfer.is_none() || capture.deadline <= now)
-        {
+        while self.captures.front().is_some_and(|capture| {
+            capture.deadline <= now
+                || (capture.primary.token.is_none()
+                    && (!matches!(capture.primary.result, Some(Received::WebLinks))
+                        || capture.fallback.token.is_none()))
+        }) {
             if let Some(capture) = self.captures.pop_front() {
                 self.deliver(capture);
             }
@@ -389,11 +417,19 @@ impl State {
     }
 
     fn deliver(&mut self, capture: Capture) {
-        if let Some(transfer) = capture.transfer {
+        for transfer in [capture.primary.token, capture.fallback.token]
+            .into_iter()
+            .flatten()
+        {
             self.handle.remove(transfer);
         }
-        if let Some(payload) = capture.payload {
-            if capture.generation == self.generation {
+        let received = if matches!(capture.primary.result, Some(Received::WebLinks)) {
+            capture.fallback.result
+        } else {
+            capture.primary.result
+        };
+        if let Some(Received::Data { payload, retain }) = received {
+            if retain && capture.generation == self.generation {
                 self.backup = Some(payload.clone());
             }
             (self.notify)(Event::Captured {
@@ -403,14 +439,29 @@ impl State {
         }
     }
 
-    fn send(&self, fd: OwnedFd, payload: Payload) -> io::Result<()> {
+    fn send(&self, fd: OwnedFd, payload: Payload, mime: &str) -> io::Result<()> {
         fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
+        let file_data = match &payload {
+            Payload::Files(paths) if mime == files::GNOME_FILES => {
+                // Nautilus rejects an empty line, including one after the final URI.
+                format!(
+                    "copy\n{}",
+                    files::encode(paths, "\n").trim_end_matches('\n')
+                )
+            }
+            Payload::Files(paths) => files::encode(paths, "\r\n"),
+            _ => String::new(),
+        };
         let mut offset = 0;
         self.handle
             .insert_source(
                 Generic::new(File::from(fd), Interest::WRITE, Mode::Level),
                 move |_, file, _| {
-                    let bytes = payload.bytes();
+                    let bytes = match &payload {
+                        Payload::Text(text) => text.as_bytes(),
+                        Payload::Png(png) => png,
+                        Payload::Files(_) => file_data.as_bytes(),
+                    };
                     let remaining = &bytes[offset..];
                     if remaining.is_empty() {
                         return Ok(PostAction::Remove);
@@ -439,22 +490,38 @@ fn choose_mime<'a>(mimes: &'a [String], own_mime: &str) -> Option<&'a String> {
     if mimes.iter().any(|mime| mime == own_mime) {
         return None;
     }
-    let file_offer = mimes.iter().any(|mime| {
-        mime.eq_ignore_ascii_case("text/uri-list")
-            || mime.eq_ignore_ascii_case("x-special/gnome-copied-files")
-    });
-    if !file_offer
-        && let Some(png) = mimes
-            .iter()
-            .find(|mime| mime.eq_ignore_ascii_case(PNG_MIME))
-    {
-        return Some(png);
-    }
-    TEXT_MIMES.iter().find_map(|preferred| {
+    find_mime(mimes, &files::MIMES)
+        .or_else(|| find_mime(mimes, &[PNG_MIME]))
+        .or_else(|| find_mime(mimes, &TEXT_MIMES))
+}
+
+fn find_mime<'a>(mimes: &'a [String], preferences: &[&str]) -> Option<&'a String> {
+    preferences.iter().find_map(|preferred| {
         mimes
             .iter()
             .find(|mime| mime.eq_ignore_ascii_case(preferred))
     })
+}
+
+fn decode(mime: &str, bytes: Vec<u8>) -> Option<Received> {
+    let (payload, retain) = if mime.eq_ignore_ascii_case(PNG_MIME) {
+        (Payload::Png(Arc::new(bytes)), true)
+    } else {
+        let text = String::from_utf8(bytes).ok()?;
+        if mime.eq_ignore_ascii_case(files::GNOME_FILES) {
+            let (copy, lines) = files::gnome_operation(&text)?;
+            (Payload::Files(files::decode(lines)?.into()), copy)
+        } else if mime.eq_ignore_ascii_case(files::URI_LIST) {
+            if files::web_links(&text) {
+                return Some(Received::WebLinks);
+            }
+            // With no explicit operation, leave ownership and any cut semantics to the source.
+            (Payload::Files(files::decode(&text)?.into()), false)
+        } else {
+            (Payload::Text(text.into()), true)
+        }
+    };
+    Some(Received::Data { payload, retain })
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -527,7 +594,7 @@ impl Dispatch<ExtDataControlSourceV1, Payload> for State {
     ) {
         match event {
             source::Event::Send { mime_type, fd } if mime_type != state.own_mime => {
-                if let Err(error) = state.send(fd, payload.clone()) {
+                if let Err(error) = state.send(fd, payload.clone(), &mime_type) {
                     eprintln!("clipboard-manager: Clipboard transfer failed: {error}");
                     (state.notify)(Event::Unavailable(Failure::Transfer));
                 }
@@ -579,16 +646,49 @@ mod tests {
     #[test]
     fn prefers_utf8_and_ignores_unsupported_and_own_offers() {
         let own = "application/x-test-owner";
-        let mut mimes = vec!["image/png".into(), "text/uri-list".into()];
+        let mut mimes = vec!["text/html".into()];
         assert_eq!(choose_mime(&mimes, own), None);
         mimes.extend(["text/plain".into(), "text/plain;charset=UTF-8".into()]);
         assert_eq!(
             choose_mime(&mimes, own).map(String::as_str),
             Some("text/plain;charset=UTF-8")
         );
-        mimes.remove(1);
+        mimes.push(PNG_MIME.into());
         assert_eq!(choose_mime(&mimes, own).map(String::as_str), Some(PNG_MIME));
+        mimes.push(files::URI_LIST.into());
+        assert_eq!(
+            choose_mime(&mimes, own).map(String::as_str),
+            Some(files::URI_LIST)
+        );
+        mimes.push(files::GNOME_FILES.into());
+        assert_eq!(
+            choose_mime(&mimes, own).map(String::as_str),
+            Some(files::GNOME_FILES)
+        );
         mimes.push(own.into());
         assert_eq!(choose_mime(&mimes, own), None);
+    }
+
+    #[test]
+    fn file_cut_and_unspecified_operations_are_captured_without_retaking_ownership() {
+        for (mime, text, can_retain) in [
+            (files::GNOME_FILES, "cut\nfile:///tmp/a", false),
+            (files::GNOME_FILES, "copy\nfile:///tmp/a", true),
+            (files::URI_LIST, "file:///tmp/a\r\n", false),
+        ] {
+            let Some(Received::Data {
+                payload: Payload::Files(paths),
+                retain,
+            }) = decode(mime, text.as_bytes().to_vec())
+            else {
+                panic!("expected a file group");
+            };
+            assert_eq!(paths.as_ref(), [PathBuf::from("/tmp/a")]);
+            assert_eq!(retain, can_retain);
+        }
+        assert!(matches!(
+            decode(files::URI_LIST, b"https://example.test/\r\n".to_vec()),
+            Some(Received::WebLinks)
+        ));
     }
 }

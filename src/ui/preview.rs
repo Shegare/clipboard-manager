@@ -9,6 +9,7 @@ use std::thread;
 
 use slint::{Image, SharedString, VecModel};
 
+use crate::clipboard::files;
 use crate::history::{Content, Entry};
 
 use super::{ClipboardWindow, pictures};
@@ -28,7 +29,8 @@ pub(super) struct Ready {
 enum Rendered {
     Text(Vec<SharedString>),
     Image(pictures::Pixels),
-    Unavailable,
+    ImageUnavailable,
+    FileUnavailable,
 }
 
 pub(super) struct Preview {
@@ -59,6 +61,17 @@ impl Preview {
                                 .collect(),
                         ),
                         Content::Image(path) => load_image(path),
+                        Content::Files(paths) => {
+                            if files::check_access(&paths).is_err() {
+                                Rendered::FileUnavailable
+                            } else {
+                                let title = match paths.as_ref() {
+                                    [path] => SharedString::from(path.to_string_lossy().as_ref()),
+                                    group => format!("Группа файлов ({})", group.len()).into(),
+                                };
+                                Rendered::Text(vec![title])
+                            }
+                        }
                     };
                     if request.generation == current.load(Ordering::Relaxed) {
                         notify(Ready {
@@ -73,6 +86,10 @@ impl Preview {
             generation,
             requests,
         })
+    }
+
+    pub(super) fn refresh_selection(&self) {
+        self.selected_id.set(None);
     }
 
     pub(super) fn select(&self, window: &ClipboardWindow, entry: Option<&Entry>) {
@@ -122,9 +139,10 @@ impl Preview {
                 window.set_preview_blocks(Rc::new(VecModel::from(blocks)).into())
             }
             Rendered::Image(pixels) => window.set_preview_image(Image::from_rgba8(pixels)),
-            Rendered::Unavailable => {
+            Rendered::ImageUnavailable => {
                 window.set_preview_status("Не удалось загрузить изображение".into())
             }
+            Rendered::FileUnavailable => window.set_preview_status("Файл недоступен".into()),
         }
     }
 }
@@ -134,7 +152,7 @@ fn load_image(path: PathBuf) -> Rendered {
         Ok(image) => Rendered::Image(pictures::pixel_buffer(image.into_rgba8())),
         Err(error) => {
             eprintln!("clipboard-manager: Failed to load the image preview: {error}");
-            Rendered::Unavailable
+            Rendered::ImageUnavailable
         }
     }
 }
