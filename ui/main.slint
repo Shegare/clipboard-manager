@@ -7,15 +7,22 @@ component Caption inherits Text {
     font-weight: 600;
 }
 
+export struct HistoryItem {
+    summary: string,
+    copied-time: string,
+}
+
 component HistoryRow inherits Rectangle {
-    in property <string> summary;
+    in property <HistoryItem> entry;
     in property <bool> selected;
+    in property <bool> show-time;
+    in property <bool> recent;
     callback clicked;
 
     border-radius: Theme.row-corner;
     border-width: 1px;
     border-color: selected ? Theme.border : transparent;
-    background: selected ? Theme.selected : pointer.has-hover ? Theme.surface : transparent;
+    background: selected ? Theme.selected : pointer.has-hover || recent ? Theme.surface : transparent;
 
     kind := Rectangle {
         x: 8px;
@@ -37,11 +44,22 @@ component HistoryRow inherits Rectangle {
 
     Text {
         x: kind.x + kind.width + 9px;
-        width: parent.width - self.x - 8px;
-        text: summary;
+        width: max(0px, time-label.x - self.x - (show-time ? 8px : 0px));
+        text: entry.summary;
         color: Theme.text;
         vertical-alignment: center;
         overflow: elide;
+    }
+
+    time-label := Text {
+        x: parent.width - self.width - 8px;
+        width: show-time ? self.preferred-width : 0px;
+        height: parent.height;
+        text: entry.copied-time;
+        visible: show-time;
+        font-size: Theme.caption-size;
+        color: Theme.muted;
+        vertical-alignment: center;
     }
 
     pointer := TouchArea {
@@ -51,8 +69,12 @@ component HistoryRow inherits Rectangle {
 }
 
 export component ClipboardWindow inherits Window {
-    in property <[string]> entries;
+    in property <[HistoryItem]> entries;
     in property <int> selected-index: -1;
+    in property <HistoryItem> recent-entry;
+    in property <bool> has-recent;
+    in property <bool> recent-selected;
+    private property <bool> show-times: self.width - 2 * Theme.panel-padding > 315px;
     in property <string> preview-text;
     in property <string> error-message;
     callback activate(int);
@@ -60,6 +82,9 @@ export component ClipboardWindow inherits Window {
     out property <int> initial-width: 720;
     out property <int> initial-height: 440;
     callback copy-selection(bool);
+    callback copy-recent;
+    callback delete-selection;
+    callback refresh-dates;
     callback dismiss();
     callback receive-events();
     callback receive-commands();
@@ -114,6 +139,20 @@ export component ClipboardWindow inherits Window {
                     width: (parent.width - Theme.panel-gap) * 0.48;
                     spacing: 8px;
 
+                    if root.has-recent: VerticalLayout {
+                        spacing: 6px;
+                        vertical-stretch: 0;
+                        Caption { text: "Последний выбранный"; }
+                        HistoryRow {
+                            height: Theme.item-height;
+                            entry: root.recent-entry;
+                            selected: root.recent-selected;
+                            show-time: root.show-times;
+                            recent: true;
+                            clicked => { root.copy-recent(); }
+                        }
+                    }
+
                     Caption { text: "История"; }
 
                     Rectangle {
@@ -125,13 +164,14 @@ export component ClipboardWindow inherits Window {
                             vertical-alignment: center;
                         }
                         history := ListView {
-                            for summary[index] in root.entries: Rectangle {
+                            for item[index] in root.entries: Rectangle {
                                 height: Theme.item-height;
                                 HistoryRow {
                                     height: parent.height - Theme.row-gap;
                                     y: 0px;
-                                    summary: summary;
+                                    entry: item;
                                     selected: index == root.selected-index;
+                                    show-time: root.show-times;
                                     clicked => {
                                         keyboard.focus();
                                         root.activate(index);
@@ -201,6 +241,12 @@ export component ClipboardWindow inherits Window {
             if (event.text == Key.Return) {
                 if (!event.repeat) {
                     root.copy-selection(true);
+                }
+                return accept;
+            }
+            if (event.text == Key.Delete) {
+                if (!event.repeat) {
+                    root.delete-selection();
                 }
                 return accept;
             }

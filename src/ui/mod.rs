@@ -3,12 +3,14 @@ use std::error::Error;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime};
 use slint::{
-    CloseRequestResponse, ComponentHandle, LogicalSize, PlatformError, SharedString, VecModel,
+    CloseRequestResponse, ComponentHandle, LogicalSize, Model, PlatformError, SharedString,
+    VecModel,
 };
 
 use crate::clipboard::{self, CopyRequest, Failure};
-use crate::history::History;
+use crate::history::{Entry, History, Selection};
 use crate::ipc::{Command, Reply, Server};
 use crate::{storage, tray};
 
@@ -28,6 +30,23 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let rows = Rc::new(VecModel::default());
     window.set_entries(rows.clone().into());
     let (tray_visibility, visibility_changes) = mpsc::channel();
+    let date_window = window.as_weak();
+    let date_history = history.clone();
+    let date_rows = rows.clone();
+    window.on_refresh_dates(move || {
+        if let Some(window) = date_window.upgrade() {
+            let history = date_history.borrow();
+            let today = Local::now().date_naive();
+            date_rows.set_vec(
+                history
+                    .entries()
+                    .iter()
+                    .map(|entry| row_item(entry, today))
+                    .collect::<Vec<_>>(),
+            );
+            show_recent(&window, &history, today);
+        }
+    });
 
     let weak_window = window.as_weak();
     let event_history = history.clone();
@@ -40,30 +59,34 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         };
         for event in receiver.try_iter() {
             match event {
-                Event::History(storage::Event::Loaded(entries)) => {
-                    rows.set_vec(
-                        entries
-                            .iter()
-                            .map(|entry| summarize(&entry.text))
-                            .collect::<Vec<_>>(),
-                    );
-                    let mut history = event_history.borrow_mut();
-                    history.replace(entries);
-                    sync_selection_index(&window, &history);
+                Event::History(storage::Event::Loaded(snapshot)) => {
+                    event_history
+                        .borrow_mut()
+                        .replace(snapshot.entries, snapshot.recent_id);
+                    window.invoke_refresh_dates();
+                    sync_selection(&window, &event_history.borrow());
                 }
                 Event::History(storage::Event::Changed(change)) => {
                     let mut history = event_history.borrow_mut();
+                    let today = Local::now().date_naive();
                     for id in change.removed {
                         if let Some(index) = history.remove(id) {
                             rows.remove(index);
                         }
                     }
                     if let Some(entry) = change.added {
-                        rows.insert(0, summarize(&entry.text));
+                        rows.insert(0, row_item(&entry, today));
                         history.prepend(entry);
                         window.invoke_on_prepend();
                     }
-                    sync_selection_index(&window, &history);
+                    if let Some((id, time)) = change.copied
+                        && let Some((index, entry)) = history.update_copy_time(id, time)
+                    {
+                        rows.set_row_data(index, row_item(entry, today));
+                    }
+                    history.set_recent(change.recent_id);
+                    show_recent(&window, &history, today);
+                    sync_selection(&window, &history);
                 }
                 Event::History(storage::Event::Unavailable) => {
                     window.set_error_message("Не удалось сохранить или загрузить историю".into());
@@ -104,6 +127,15 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         notify(Event::History(storage::Event::Unavailable));
     }
     let recorder = storage.as_ref().ok().map(storage::Worker::recorder);
+    let delete_history = history.clone();
+    let delete_recorder = recorder.clone();
+    window.on_delete_selection(move || {
+        if let Some(recorder) = &delete_recorder
+            && let Some((_, entry)) = delete_history.borrow().selection()
+        {
+            recorder.delete(entry.id);
+        }
+    });
     let clipboard = clipboard::start(move |event| match event {
         clipboard::Event::Captured { text, initial } => {
             if let Some(recorder) = &recorder {
@@ -163,6 +195,16 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         }
     });
 
+    let recent_window = window.as_weak();
+    let recent_history = history.clone();
+    window.on_copy_recent(move || {
+        if let Some(window) = recent_window.upgrade() {
+            recent_history.borrow_mut().select_recent();
+            show_selection(&window, &recent_history.borrow());
+            window.invoke_copy_selection(true);
+        }
+    });
+
     let activate_window = window.as_weak();
     let activate_history = history.clone();
     window.on_activate(move |index| {
@@ -185,7 +227,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
             let mut history = navigation_history.borrow_mut();
             history.move_selection(direction as isize);
             show_selection(&window, &history);
-            if history.selection().is_some() {
+            if matches!(history.selection(), Some((Selection::Row(_), _))) {
                 window.invoke_reveal_selection();
             }
         }
@@ -295,11 +337,13 @@ fn show(
     if !window.window().is_visible() {
         history.borrow_mut().clear_selection();
         window.set_selected_index(-1);
+        window.set_recent_selected(false);
         window.set_preview_text(SharedString::default());
         window.window().set_size(LogicalSize::new(
             window.get_initial_width() as f32,
             window.get_initial_height() as f32,
         ));
+        window.invoke_refresh_dates();
         window.invoke_reset_view();
         window.show()?;
         let _ = tray_visibility.send(true);
@@ -324,18 +368,70 @@ fn show_window_error(window: &ClipboardWindow, error: &PlatformError) {
 }
 
 fn show_selection(window: &ClipboardWindow, history: &History) {
-    sync_selection_index(window, history);
+    sync_selection(window, history);
     if let Some((_, entry)) = history.selection() {
         window.set_preview_text(entry.text.as_ref().into());
     }
 }
 
-fn sync_selection_index(window: &ClipboardWindow, history: &History) {
-    if let Some((index, _)) = history.selection() {
-        window.set_selected_index(index as i32);
-    } else {
-        window.set_selected_index(-1);
+fn sync_selection(window: &ClipboardWindow, history: &History) {
+    let selection = history.selection().map(|(selection, _)| selection);
+    let index = match selection {
+        Some(Selection::Row(index)) => index as i32,
+        _ => -1,
+    };
+    window.set_selected_index(index);
+    window.set_recent_selected(selection == Some(Selection::Recent));
+    if selection.is_none() {
         window.set_preview_text(SharedString::default());
+    }
+}
+
+fn show_recent(window: &ClipboardWindow, history: &History, today: NaiveDate) {
+    let recent = history.recent();
+    window.set_has_recent(recent.is_some());
+    window.set_recent_entry(
+        recent
+            .map(|entry| row_item(entry, today))
+            .unwrap_or_default(),
+    );
+}
+
+fn row_item(entry: &Entry, today: NaiveDate) -> HistoryItem {
+    let copied_time = DateTime::from_timestamp_millis(entry.copied_at)
+        .map(|date| format_copy_time(date.with_timezone(&Local).naive_local(), today))
+        .unwrap_or_default();
+    HistoryItem {
+        summary: summarize(&entry.text),
+        copied_time: copied_time.into(),
+    }
+}
+
+fn format_copy_time(timestamp: NaiveDateTime, today: NaiveDate) -> String {
+    const MONTHS: [&str; 12] = [
+        "янв.",
+        "февр.",
+        "мар.",
+        "апр.",
+        "мая",
+        "июня",
+        "июля",
+        "авг.",
+        "сент.",
+        "окт.",
+        "нояб.",
+        "дек.",
+    ];
+    let date = timestamp.date();
+    let time = timestamp.format("%H:%M");
+    if date == today {
+        time.to_string()
+    } else if today.pred_opt() == Some(date) {
+        format!("Вчера, {time}")
+    } else if date.year() == today.year() {
+        format!("{} {}, {time}", date.day(), MONTHS[date.month0() as usize])
+    } else {
+        format!("{}, {time}", date.format("%d.%m.%Y"))
     }
 }
 
@@ -351,4 +447,29 @@ fn summarize(text: &str) -> SharedString {
         })
         .collect::<String>()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_times_use_local_calendar_dates() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let at = |year, month, day| {
+            NaiveDate::from_ymd_opt(year, month, day)
+                .unwrap()
+                .and_hms_opt(14, 32, 0)
+                .unwrap()
+        };
+        assert_eq!(format_copy_time(at(2026, 12, 17), today), "14:32");
+        assert_eq!(format_copy_time(at(2026, 12, 16), today), "Вчера, 14:32");
+        assert_eq!(format_copy_time(at(2026, 12, 12), today), "12 дек., 14:32");
+        assert_eq!(
+            format_copy_time(at(2025, 12, 12), today),
+            "12.12.2025, 14:32"
+        );
+        let new_year = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        assert_eq!(format_copy_time(at(2026, 12, 31), new_year), "Вчера, 14:32");
+    }
 }

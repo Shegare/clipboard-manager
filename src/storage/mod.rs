@@ -36,15 +36,29 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    history_state (id) {
+        id -> Integer,
+        last_selected_id -> Nullable<BigInt>,
+    }
+}
+
 pub enum Event {
-    Loaded(Vec<Entry>),
+    Loaded(Snapshot),
     Changed(Change),
     Unavailable,
+}
+
+pub struct Snapshot {
+    pub entries: Vec<Entry>,
+    pub recent_id: Option<i64>,
 }
 
 pub struct Change {
     pub added: Option<Entry>,
     pub removed: Vec<i64>,
+    pub copied: Option<(i64, i64)>,
+    pub recent_id: Option<i64>,
 }
 
 enum Request {
@@ -54,6 +68,7 @@ enum Request {
         initial: bool,
     },
     Copied(i64, i64),
+    Delete(i64),
     Shutdown,
 }
 
@@ -71,6 +86,10 @@ impl Recorder {
 
     pub fn copied(&self, id: i64) {
         let _ = self.0.send(Request::Copied(id, now()));
+    }
+
+    pub fn delete(&self, id: i64) {
+        let _ = self.0.send(Request::Delete(id));
     }
 }
 
@@ -122,7 +141,8 @@ fn run(requests: Receiver<Request>, notify: &impl Fn(Event)) -> StorageResult<()
                 time,
                 initial,
             }) => store.record(text, time, initial),
-            Ok(Request::Copied(id, time)) => store.touch(id, time).map(|()| None),
+            Ok(Request::Copied(id, time)) => store.touch(id, time),
+            Ok(Request::Delete(id)) => store.delete(id),
             Err(RecvTimeoutError::Timeout) => Ok(None),
         };
         let change = match result {
@@ -201,6 +221,7 @@ impl Store {
         let mut db = SqliteConnection::establish(&format!("file:{path}?mode=rw"))?;
         db.batch_execute("PRAGMA busy_timeout = 3000;")?;
         db.batch_execute("PRAGMA auto_vacuum = FULL;")?;
+        db.batch_execute("PRAGMA foreign_keys = ON;")?;
         db.immediate_transaction::<_, Box<dyn Error + Send + Sync>, _>(|db| {
             db.run_pending_migrations(MIGRATIONS)?;
             prune(db, limits)?;
@@ -209,22 +230,27 @@ impl Store {
         Ok(Self { db, limits })
     }
 
-    fn load(&mut self) -> StorageResult<Vec<Entry>> {
+    fn load(&mut self) -> StorageResult<Snapshot> {
         use self::text_history::dsl::*;
-        text_history
-            .select((id, contents))
-            .order(id.desc())
-            .load_iter::<(i64, Vec<u8>), _>(&mut self.db)?
-            .map(|row| {
-                let (entry_id, bytes) = row?;
-                let text = String::from_utf8(bytes)
-                    .map_err(|_| io::Error::other("Invalid UTF-8 in the history database"))?;
-                Ok(Entry {
-                    id: entry_id,
-                    text: text.into(),
+        self.db.transaction(|db| {
+            let recent_id = recent_id(db)?;
+            let entries = text_history
+                .select((id, contents, copied_at))
+                .order(id.desc())
+                .load_iter::<(i64, Vec<u8>, i64), _>(db)?
+                .map(|row| {
+                    let (entry_id, bytes, copy_time) = row?;
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| io::Error::other("Invalid UTF-8 in the history database"))?;
+                    Ok(Entry {
+                        id: entry_id,
+                        text: text.into(),
+                        copied_at: copy_time,
+                    })
                 })
-            })
-            .collect()
+                .collect::<StorageResult<_>>()?;
+            Ok(Snapshot { entries, recent_id })
+        })
     }
 
     fn data_version(&mut self) -> QueryResult<i64> {
@@ -240,38 +266,20 @@ impl Store {
 
     fn record(&mut self, text: Arc<str>, time: i64, initial: bool) -> QueryResult<Option<Change>> {
         use self::text_history::dsl::*;
-        if text.len() > MAX_TEXT_BYTES || text.len() as i64 > self.limits.bytes {
+        // A replay at startup is not a new copy. In particular, it can contain a deleted entry.
+        if initial || text.len() > MAX_TEXT_BYTES || text.len() as i64 > self.limits.bytes {
             return Ok(None);
         }
 
         let limits = self.limits;
         self.db.immediate_transaction(|db| {
-            let duplicate = if initial {
-                // Wayland replays the active clipboard when the manager connects.
-                let existing = text_history
-                    .filter(byte_size.eq(text.len() as i64))
-                    .filter(contents.eq(text.as_bytes()));
-                diesel::select(diesel::dsl::exists(existing)).get_result::<bool>(db)?
-            } else {
-                let latest_id = text_history
-                    .select(id)
-                    .order(id.desc())
-                    .first::<i64>(db)
-                    .optional()?;
-                if let Some(latest_id) = latest_id {
-                    let repeated = text_history
-                        .find(latest_id)
-                        .filter(contents.eq(text.as_bytes()));
-                    diesel::update(repeated)
-                        .set(copied_at.eq(time))
-                        .execute(db)?
-                        != 0
-                } else {
-                    false
-                }
-            };
-            if duplicate {
-                return Ok(None);
+            let latest = text_history
+                .select((id, contents.eq(text.as_bytes())))
+                .order(id.desc())
+                .first::<(i64, bool)>(db)
+                .optional()?;
+            if let Some((latest_id, true)) = latest {
+                return record_copy(db, latest_id, time);
             }
 
             let entry_id = diesel::insert_into(text_history)
@@ -282,19 +290,74 @@ impl Store {
                 ))
                 .returning(id)
                 .get_result(db)?;
+            set_recent(db, entry_id)?;
             let removed = prune(db, limits)?;
-            let added = (!removed.contains(&entry_id)).then_some(Entry { id: entry_id, text });
-            Ok(Some(Change { added, removed }))
+            let added = (!removed.contains(&entry_id)).then_some(Entry {
+                id: entry_id,
+                text,
+                copied_at: time,
+            });
+            let recent_id = added.as_ref().map(|entry| entry.id);
+            Ok(Some(Change {
+                added,
+                removed,
+                copied: None,
+                recent_id,
+            }))
         })
     }
 
-    fn touch(&mut self, entry_id: i64, time: i64) -> QueryResult<()> {
-        use self::text_history::dsl::*;
-        diesel::update(text_history.find(entry_id))
-            .set(copied_at.eq(time))
-            .execute(&mut self.db)?;
-        Ok(())
+    fn touch(&mut self, entry_id: i64, time: i64) -> QueryResult<Option<Change>> {
+        self.db
+            .immediate_transaction(|db| record_copy(db, entry_id, time))
     }
+
+    fn delete(&mut self, entry_id: i64) -> QueryResult<Option<Change>> {
+        use self::text_history::dsl::*;
+        self.db.immediate_transaction(|db| {
+            let deleted = diesel::delete(text_history.find(entry_id)).execute(db)?;
+            if deleted == 0 {
+                return Ok(None);
+            }
+            Ok(Some(Change {
+                added: None,
+                removed: vec![entry_id],
+                copied: None,
+                recent_id: recent_id(db)?,
+            }))
+        })
+    }
+}
+
+fn recent_id(db: &mut SqliteConnection) -> QueryResult<Option<i64>> {
+    history_state::table
+        .find(1)
+        .select(history_state::last_selected_id)
+        .first(db)
+}
+
+fn set_recent(db: &mut SqliteConnection, entry_id: i64) -> QueryResult<()> {
+    diesel::update(history_state::table.find(1))
+        .set(history_state::last_selected_id.eq(entry_id))
+        .execute(db)?;
+    Ok(())
+}
+
+fn record_copy(db: &mut SqliteConnection, entry_id: i64, time: i64) -> QueryResult<Option<Change>> {
+    use self::text_history::dsl::*;
+    let updated = diesel::update(text_history.find(entry_id))
+        .set(copied_at.eq(time))
+        .execute(db)?;
+    if updated == 0 {
+        return Ok(None);
+    }
+    set_recent(db, entry_id)?;
+    Ok(Some(Change {
+        added: None,
+        removed: Vec::new(),
+        copied: Some((entry_id, time)),
+        recent_id: Some(entry_id),
+    }))
 }
 
 fn prune(db: &mut SqliteConnection, limits: Limits) -> QueryResult<Vec<i64>> {
@@ -335,34 +398,35 @@ mod tests {
             .path()
             .join(OsStr::from_bytes(b"data #?%\xff/history.db"));
         let text = "  первая строка\n\tвторая\0строка  ";
-        let (first, last_id) = {
+        {
             let mut store = Store::open(&path, LIMITS).unwrap();
             store.db.revert_last_migration(MIGRATIONS).unwrap();
-            let first = store
-                .record(text.into(), 10, true)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
-            store.record("B".into(), 20, false).unwrap();
-            store.record("C".into(), 30, false).unwrap();
-            let last_id = store
-                .record("D".into(), 40, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap()
-                .id;
-            diesel::delete(text_history.find(last_id))
+            store.db.revert_last_migration(MIGRATIONS).unwrap();
+            for (entry_id, value, added, copied) in [
+                (1_i64, text, 10_i64, 50_i64),
+                (2, "B", 20, 20),
+                (3, "C", 30, 30),
+                (4, "D", 40, 40),
+            ] {
+                diesel::insert_into(text_history)
+                    .values((
+                        id.eq(entry_id),
+                        contents.eq(value.as_bytes()),
+                        added_at.eq(added),
+                        copied_at.eq(copied),
+                    ))
+                    .execute(&mut store.db)
+                    .unwrap();
+            }
+            diesel::delete(text_history.find(4_i64))
                 .execute(&mut store.db)
                 .unwrap();
-            store.touch(first.id, 50).unwrap();
-            (first, last_id)
-        };
+        }
 
         let mut store = Store::open(&path, LIMITS).unwrap();
         assert!(store.record(text.into(), 60, true).unwrap().is_none());
-        let entries = store.load().unwrap();
+        let snapshot = store.load().unwrap();
+        let entries = snapshot.entries;
         assert_eq!(
             entries
                 .iter()
@@ -370,9 +434,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["C", "B", text]
         );
-        assert_eq!(entries[2].id, first.id);
+        assert_eq!(entries[2].id, 1);
+        assert_eq!(snapshot.recent_id, Some(1));
         let dates = text_history
-            .find(first.id)
+            .find(1_i64)
             .select((added_at, copied_at))
             .first::<(i64, i64)>(&mut store.db)
             .unwrap();
@@ -383,7 +448,7 @@ mod tests {
             .unwrap()
             .added
             .unwrap();
-        assert!(added.id > last_id);
+        assert!(added.id > 4);
         assert_eq!(
             fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
             0o700
@@ -403,7 +468,9 @@ mod tests {
             .unwrap()
             .added
             .unwrap();
-        assert!(store.record("Тест".into(), 20, false).unwrap().is_none());
+        let copied = store.record("Тест".into(), 20, false).unwrap().unwrap();
+        assert!(copied.added.is_none());
+        assert_eq!(copied.recent_id, Some(first.id));
         store.record("Тест2".into(), 30, false).unwrap();
         store.touch(first.id, 35).unwrap();
         let new_id = store
@@ -413,13 +480,16 @@ mod tests {
             .added
             .unwrap()
             .id;
-        assert!(store.record("Тест".into(), 50, false).unwrap().is_none());
+        let copied = store.record("Тест".into(), 50, false).unwrap().unwrap();
+        assert!(copied.added.is_none());
+        assert_eq!(copied.copied, Some((new_id, 50)));
 
         // Downgrading would reintroduce the old uniqueness rule. Keep all rows on failure.
+        store.db.revert_last_migration(MIGRATIONS).unwrap();
         assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
         drop(store);
         let mut store = Store::open(&path, LIMITS).unwrap();
-        let entries = store.load().unwrap();
+        let entries = store.load().unwrap().entries;
         assert_eq!(
             entries
                 .iter()
@@ -471,6 +541,7 @@ mod tests {
             store
                 .load()
                 .unwrap()
+                .entries
                 .iter()
                 .map(|entry| entry.id)
                 .collect::<Vec<_>>(),
@@ -485,7 +556,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(store.load().unwrap()[0].id, e.id);
+        let snapshot = store.load().unwrap();
+        assert_eq!(snapshot.entries[0].id, e.id);
+        assert_eq!(snapshot.recent_id, None);
     }
 
     #[test]
@@ -498,7 +571,54 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(store.load().unwrap().is_empty());
+        assert!(store.load().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn deletion_clears_only_the_deleted_recent_and_remains_deleted_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data/history.db");
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        store.record("A".into(), 10, false).unwrap();
+        store.record("B".into(), 20, false).unwrap();
+        store.record("C".into(), 30, false).unwrap();
+        let ids = store
+            .load()
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>();
+        let chosen = store.touch(ids[2], 40).unwrap().unwrap();
+        assert_eq!(chosen.copied, Some((ids[2], 40)));
+        assert_eq!(
+            store.delete(ids[1]).unwrap().unwrap().recent_id,
+            Some(ids[2])
+        );
+        drop(store);
+
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        assert_eq!(store.load().unwrap().recent_id, Some(ids[2]));
+        let deleted = store.delete(ids[2]).unwrap().unwrap();
+        assert_eq!(deleted.removed, [ids[2]]);
+        assert_eq!(deleted.recent_id, None);
+        assert!(store.touch(ids[2], 45).unwrap().is_none());
+        drop(store);
+
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        assert!(store.record("A".into(), 50, true).unwrap().is_none());
+        let snapshot = store.load().unwrap();
+        assert_eq!(snapshot.recent_id, None);
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].id, ids[0]);
+        assert!(
+            store
+                .record("A".into(), 60, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .is_some()
+        );
     }
 
     #[test]
