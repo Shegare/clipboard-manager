@@ -226,11 +226,15 @@ export component ClipboardWindow inherits Window {
     keyboard := FocusScope {
         init => { self.focus(); }
         key-pressed(event) => {
-            if (event.text == Key.UpArrow) {
+            if (event.text == Key.UpArrow
+                || (event.modifiers.control
+                    && (event.text == "k" || event.text == "K" || event.text == "л" || event.text == "Л"))) {
                 root.navigate(-1);
                 return accept;
             }
-            if (event.text == Key.DownArrow) {
+            if (event.text == Key.DownArrow
+                || (event.modifiers.control
+                    && (event.text == "j" || event.text == "J" || event.text == "о" || event.text == "О"))) {
                 root.navigate(1);
                 return accept;
             }
