@@ -1,3 +1,5 @@
+mod preview;
+
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
@@ -14,12 +16,15 @@ use crate::history::{Entry, History, Selection};
 use crate::ipc::{Command, Reply, Server};
 use crate::{storage, tray};
 
+use self::preview::Preview;
+
 slint::include_modules!();
 
 enum Event {
     History(storage::Event),
     ClipboardUnavailable(Failure),
     Copied(u64),
+    PreviewReady(preview::Ready),
 }
 
 pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
@@ -53,6 +58,22 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let event_pending = pending.clone();
     let event_visibility = tray_visibility.clone();
     let (events, receiver) = mpsc::channel();
+    let event_window = window.as_weak();
+    let notify = move |event| {
+        if events.send(event).is_ok() {
+            let _ = event_window.upgrade_in_event_loop(|window| window.invoke_receive_events());
+        }
+    };
+    let notify_preview = notify.clone();
+    let preview = Rc::new(
+        Preview::start(move |ready| {
+            notify_preview(Event::PreviewReady(ready));
+        })
+        .map_err(|error| {
+            std::io::Error::other(format!("Failed to start preview worker: {error}"))
+        })?,
+    );
+    let event_preview = preview.clone();
     window.on_receive_events(move || {
         let Some(window) = weak_window.upgrade() else {
             return;
@@ -64,7 +85,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                         .borrow_mut()
                         .replace(snapshot.entries, snapshot.recent_id);
                     window.invoke_refresh_dates();
-                    sync_selection(&window, &event_history.borrow());
+                    show_selection(&window, &event_history.borrow(), &event_preview);
                 }
                 Event::History(storage::Event::Changed(change)) => {
                     let mut history = event_history.borrow_mut();
@@ -94,13 +115,9 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     }
                     history.set_recent(change.recent_id);
                     show_recent(&window, &history, today);
-                    if selected_deleted {
-                        show_selection(&window, &history);
-                        if history.selection().is_some() {
-                            window.invoke_reveal_selection();
-                        }
-                    } else {
-                        sync_selection(&window, &history);
+                    show_selection(&window, &history, &event_preview);
+                    if selected_deleted && history.selection().is_some() {
+                        window.invoke_reveal_selection();
                     }
                 }
                 Event::History(storage::Event::Unavailable) => {
@@ -120,21 +137,18 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     window.set_error_message(message.into());
                 }
                 Event::Copied(id) if event_pending.get() == Some(id) => {
-                    if let Err(error) = hide(&window, &event_pending, &event_visibility) {
+                    if let Err(error) =
+                        hide(&window, &event_pending, &event_visibility, &event_preview)
+                    {
                         show_window_error(&window, &error);
                     }
                 }
                 Event::Copied(_) => {}
+                Event::PreviewReady(ready) => event_preview.show(&window, ready),
             }
         }
     });
 
-    let event_window = window.as_weak();
-    let notify = move |event| {
-        if events.send(event).is_ok() {
-            let _ = event_window.upgrade_in_event_loop(|window| window.invoke_receive_events());
-        }
-    };
     let notify_history = notify.clone();
     let storage = storage::Worker::start(move |event| notify_history(Event::History(event)));
     if let Err(error) = &storage {
@@ -212,16 +226,18 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
 
     let recent_window = window.as_weak();
     let recent_history = history.clone();
+    let recent_preview = preview.clone();
     window.on_copy_recent(move || {
         if let Some(window) = recent_window.upgrade() {
             recent_history.borrow_mut().select_recent();
-            show_selection(&window, &recent_history.borrow());
+            show_selection(&window, &recent_history.borrow(), &recent_preview);
             window.invoke_copy_selection(true);
         }
     });
 
     let activate_window = window.as_weak();
     let activate_history = history.clone();
+    let activate_preview = preview.clone();
     window.on_activate(move |index| {
         let Some(window) = activate_window.upgrade() else {
             return;
@@ -231,17 +247,18 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         } else if let Ok(index) = usize::try_from(index) {
             let mut history = activate_history.borrow_mut();
             history.select(index);
-            show_selection(&window, &history);
+            show_selection(&window, &history, &activate_preview);
         }
     });
 
     let navigation_window = window.as_weak();
     let navigation_history = history.clone();
+    let navigation_preview = preview.clone();
     window.on_navigate(move |direction| {
         if let Some(window) = navigation_window.upgrade() {
             let mut history = navigation_history.borrow_mut();
             history.move_selection(direction as isize);
-            show_selection(&window, &history);
+            show_selection(&window, &history, &navigation_preview);
             if matches!(history.selection(), Some((Selection::Row(_), _))) {
                 window.invoke_reveal_selection();
             }
@@ -251,9 +268,15 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let dismiss_window = window.as_weak();
     let dismiss_pending = pending.clone();
     let dismiss_visibility = tray_visibility.clone();
+    let dismiss_preview = preview.clone();
     window.on_dismiss(move || {
         if let Some(window) = dismiss_window.upgrade()
-            && let Err(error) = hide(&window, &dismiss_pending, &dismiss_visibility)
+            && let Err(error) = hide(
+                &window,
+                &dismiss_pending,
+                &dismiss_visibility,
+                &dismiss_preview,
+            )
         {
             show_window_error(&window, &error);
         }
@@ -268,7 +291,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     });
 
     if initial_show {
-        show(&window, &history, &tray_visibility)?;
+        show(&window, &history, &tray_visibility, &preview)?;
     }
     let quit_reply = Rc::new(Cell::new(None));
     let dispatch = connect_commands(
@@ -276,6 +299,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         history,
         pending,
         tray_visibility,
+        preview,
         quit_reply.clone(),
     );
     let ipc_dispatch = dispatch.clone();
@@ -301,6 +325,7 @@ fn connect_commands(
     history: Rc<RefCell<History>>,
     pending: Rc<Cell<Option<u64>>>,
     tray_visibility: Sender<bool>,
+    preview: Rc<Preview>,
     quit_reply: Rc<Cell<Option<Reply>>>,
 ) -> impl Fn(Command, Option<Reply>) + Clone + Send + 'static {
     let window_weak = window.as_weak();
@@ -312,10 +337,12 @@ fn connect_commands(
         for (command, reply) in receiver.try_iter() {
             let result = match command {
                 Command::Toggle if window.window().is_visible() => {
-                    hide(&window, &pending, &tray_visibility)
+                    hide(&window, &pending, &tray_visibility, &preview)
                 }
-                Command::Show | Command::Toggle => show(&window, &history, &tray_visibility),
-                Command::Hide => hide(&window, &pending, &tray_visibility),
+                Command::Show | Command::Toggle => {
+                    show(&window, &history, &tray_visibility, &preview)
+                }
+                Command::Hide => hide(&window, &pending, &tray_visibility, &preview),
                 Command::Daemon => Ok(()),
                 Command::Quit => {
                     if slint::quit_event_loop().is_ok() {
@@ -348,12 +375,13 @@ fn show(
     window: &ClipboardWindow,
     history: &RefCell<History>,
     tray_visibility: &Sender<bool>,
+    preview: &Preview,
 ) -> Result<(), PlatformError> {
     if !window.window().is_visible() {
         history.borrow_mut().clear_selection();
         window.set_selected_index(-1);
         window.set_recent_selected(false);
-        window.set_preview_text(SharedString::default());
+        preview.select(window, None);
         window.window().set_size(LogicalSize::new(
             window.get_initial_width() as f32,
             window.get_initial_height() as f32,
@@ -370,9 +398,11 @@ fn hide(
     window: &ClipboardWindow,
     pending: &Cell<Option<u64>>,
     tray_visibility: &Sender<bool>,
+    preview: &Preview,
 ) -> Result<(), PlatformError> {
     pending.set(None);
     window.hide()?;
+    preview.select(window, None);
     let _ = tray_visibility.send(false);
     Ok(())
 }
@@ -382,23 +412,17 @@ fn show_window_error(window: &ClipboardWindow, error: &PlatformError) {
     window.set_error_message("Не удалось изменить состояние окна".into());
 }
 
-fn show_selection(window: &ClipboardWindow, history: &History) {
-    sync_selection(window, history);
-    if let Some((_, entry)) = history.selection() {
-        window.set_preview_text(entry.text.as_ref().into());
-    }
-}
-
-fn sync_selection(window: &ClipboardWindow, history: &History) {
-    let selection = history.selection().map(|(selection, _)| selection);
+fn show_selection(window: &ClipboardWindow, history: &History, preview: &Preview) {
+    let selected = history.selection();
+    let selection = selected.map(|(selection, _)| selection);
     let index = match selection {
         Some(Selection::Row(index)) => index as i32,
         _ => -1,
     };
     window.set_selected_index(index);
     window.set_recent_selected(selection == Some(Selection::Recent));
-    if selection.is_none() {
-        window.set_preview_text(SharedString::default());
+    if window.window().is_visible() {
+        preview.select(window, selected.map(|(_, entry)| entry));
     }
 }
 

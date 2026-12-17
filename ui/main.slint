@@ -1,4 +1,4 @@
-import { ListView, ScrollView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 component Caption inherits Text {
@@ -75,7 +75,8 @@ export component ClipboardWindow inherits Window {
     in property <bool> has-recent;
     in property <bool> recent-selected;
     private property <bool> show-times: self.width - 2 * Theme.panel-padding > 315px;
-    in property <string> preview-text;
+    in property <[string]> preview-blocks;
+    in property <string> preview-status;
     in property <string> error-message;
     callback activate(int);
     callback navigate(int);
@@ -91,8 +92,11 @@ export component ClipboardWindow inherits Window {
 
     public function reset-view() {
         history.content-y = 0px;
-        preview.content-y = 0px;
         keyboard.focus();
+    }
+
+    public function reset-preview() {
+        preview.content-y = 0px;
     }
 
     public function reveal-selection() {
@@ -104,8 +108,6 @@ export component ClipboardWindow inherits Window {
             history.content-y -= Theme.item-height;
         }
     }
-
-    changed preview-text => { preview.content-y = 0px; }
 
     title: "Менеджер буфера обмена";
     no-frame: true;
@@ -195,20 +197,25 @@ export component ClipboardWindow inherits Window {
 
                         Caption { text: "Предпросмотр"; }
 
-                        preview := ScrollView {
+                        Rectangle {
                             vertical-stretch: 1;
-                            content-width: self.visible-width;
-                            content-height: max(self.visible-height, body.preferred-height);
-                            horizontal-scrollbar-policy: always-off;
-                            body := Text {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width;
-                                height: self.preferred-height;
-                                text: root.preview-text;
-                                color: Theme.text;
-                                font-family: Theme.mono;
-                                wrap: word-wrap;
+                            preview := ListView {
+                                horizontal-scrollbar-policy: always-off;
+                                for block in root.preview-blocks: Rectangle {
+                                    height: max(body.font-size, body.preferred-height);
+                                    body := Text {
+                                        width: parent.width;
+                                        height: self.preferred-height;
+                                        text: block;
+                                        color: Theme.text;
+                                        font-family: Theme.mono;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            if root.preview-status != "": Text {
+                                text: root.preview-status;
+                                color: Theme.muted;
                             }
                         }
                     }
