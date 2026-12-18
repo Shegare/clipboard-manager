@@ -1,4 +1,5 @@
 mod files;
+mod geometry;
 mod pictures;
 mod preview;
 
@@ -8,10 +9,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime};
-use slint::{
-    CloseRequestResponse, ComponentHandle, LogicalSize, Model, PlatformError, SharedString,
-    VecModel,
-};
+use slint::{CloseRequestResponse, ComponentHandle, Model, PlatformError, SharedString, VecModel};
 
 use crate::clipboard::paste::{self, Target};
 use crate::clipboard::{self, CopyRequest, Failure};
@@ -34,6 +32,12 @@ enum Event {
 pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let window = ClipboardWindow::new()?;
     slint::set_xdg_app_id(paste::APP_ID)?;
+    let resize_window = window.as_weak();
+    window.on_resize_window(move |width, height| {
+        if let Some(window) = resize_window.upgrade() {
+            geometry::resize(&window, width, height);
+        }
+    });
     let history = Rc::new(RefCell::new(History::default()));
     let pending = Rc::new(Cell::new(None));
     let paste_target = Rc::new(Cell::new(None::<Target>));
@@ -555,10 +559,7 @@ fn show(
         window.set_selected_index(-1);
         window.set_recent_selected(false);
         preview.select(window, None);
-        window.window().set_size(LogicalSize::new(
-            window.get_initial_width() as f32,
-            window.get_initial_height() as f32,
-        ));
+        geometry::reset(window);
         window.invoke_refresh_dates();
         window.invoke_reset_view();
         paste_target.set(Target::capture());

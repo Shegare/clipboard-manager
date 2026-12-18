@@ -102,6 +102,48 @@ component ActionButton inherits Rectangle {
     }
 }
 
+component ResizeHandle inherits Rectangle {
+    in property <string> label;
+    in property <bool> vertical;
+    in property <bool> active;
+    out property <bool> focused: keys.has-focus;
+    callback adjust(int);
+    callback other-key(KeyEvent) -> EventResult;
+
+    accessible-role: slider;
+    accessible-label: label;
+    border-radius: 5px;
+    background: keys.has-focus || active ? Theme.selected : transparent;
+    forward-focus: keys;
+
+    Rectangle {
+        width: root.vertical ? 3px : 28px;
+        height: root.vertical ? 28px : 3px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 2px;
+        background: keys.has-focus || root.active ? Theme.accent : Theme.border;
+    }
+
+    keys := FocusScope {
+        enabled: root.visible;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == (root.vertical ? Key.LeftArrow : Key.UpArrow)) {
+                    root.adjust(-1);
+                    return accept;
+                }
+                if (event.text == (root.vertical ? Key.RightArrow : Key.DownArrow)) {
+                    root.adjust(1);
+                    return accept;
+                }
+            }
+            return root.other-key(event);
+        }
+    }
+}
+
 component HistoryRow inherits Rectangle {
     in property <HistoryItem> entry;
     in property <HistoryThumbnail> thumbnail;
@@ -170,7 +212,7 @@ component HistoryRow inherits Rectangle {
         }
     }
 
-    Text {
+    summary := Text {
         x: kind.x + kind.width + 9px;
         width: max(0px, time-label.x - self.x - (show-time ? 8px : 0px));
         text: entry.summary;
@@ -181,10 +223,12 @@ component HistoryRow inherits Rectangle {
 
     time-label := Text {
         x: parent.width - self.width - root.end-width - 8px;
-        width: show-time ? self.preferred-width : 0px;
+        width: show-time ? min(self.preferred-width, max(0px,
+            parent.width - root.end-width - 16px - summary.x - 24px)) : 0px;
         height: parent.height;
         text: entry.copied-time;
         visible: show-time;
+        overflow: elide;
         font-size: Theme.caption-size;
         color: Theme.muted;
         vertical-alignment: center;
@@ -234,7 +278,9 @@ export component ClipboardWindow inherits Window {
     in property <HistoryItem> recent-entry;
     in property <bool> has-recent;
     in property <bool> recent-selected;
-    private property <bool> show-times: self.width - 2 * Theme.panel-padding > 315px;
+    private property <bool> stacked: panels.width <= 480px;
+    private property <bool> show-times: panels.width > 315px;
+    private property <float> history-share: 0.48;
     in property <[string]> preview-blocks;
     in property <[FilePreviewField]> file-fields;
     in property <image> file-thumbnail;
@@ -269,6 +315,11 @@ export component ClipboardWindow inherits Window {
     callback navigate(int);
     out property <int> initial-width: 720;
     out property <int> initial-height: 440;
+    in property <int> window-min-width;
+    in property <int> window-min-height;
+    in property <int> window-max-width;
+    in property <int> window-max-height;
+    callback resize-window(int, int);
     callback copy-selection(bool);
     callback copy-recent;
     callback delete-selection;
@@ -296,7 +347,59 @@ export component ClipboardWindow inherits Window {
     public function reset-view() {
         root.cancel-reorder();
         root.reset-history-scroll();
+        root.history-share = 0.48;
         search.focus();
+    }
+
+    changed stacked => {
+        if (root.stacked && divider.focused) {
+            width-handle.focus();
+        }
+    }
+
+    function handle-resize-focus(event: KeyEvent) -> bool {
+        if (event.text != Key.F6 || event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
+            return false;
+        }
+        if (!event.repeat) {
+            if (event.modifiers.shift) {
+                if (width-handle.focused) {
+                    search.focus();
+                } else if (height-handle.focused) {
+                    width-handle.focus();
+                } else if (divider.focused || root.stacked) {
+                    height-handle.focus();
+                } else {
+                    divider.focus();
+                }
+            } else if (width-handle.focused) {
+                height-handle.focus();
+            } else if (height-handle.focused && !root.stacked) {
+                divider.focus();
+            } else if (height-handle.focused || divider.focused) {
+                search.focus();
+            } else {
+                width-handle.focus();
+            }
+        }
+        return true;
+    }
+
+    function resize-handle-key(event: KeyEvent) -> EventResult {
+        if (root.handle-resize-focus(event) || root.handle-filter-key(event)) {
+            return accept;
+        }
+        if (event.text == Key.Escape) {
+            if (!event.repeat) {
+                root.dismiss();
+            }
+            return accept;
+        }
+        if (root.is-search-shortcut(event)) {
+            search.focus();
+            return accept;
+        }
+        return reject;
     }
 
     public function reset-history-scroll() {
@@ -379,6 +482,11 @@ export component ClipboardWindow inherits Window {
             && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С");
     }
 
+    pure function is-search-shortcut(event: KeyEvent) -> bool {
+        return event.modifiers.control
+            && (event.text == "f" || event.text == "F" || event.text == "а" || event.text == "А");
+    }
+
     public function reset-preview() {
         preview.content-y = 0px;
         file-details.content-y = 0px;
@@ -423,10 +531,13 @@ export component ClipboardWindow inherits Window {
 
     title: "Менеджер буфера обмена";
     no-frame: true;
+    resize-border-width: 9px;
     preferred-width: root.initial-width * 1px;
     preferred-height: root.initial-height * 1px;
-    min-width: 350px;
-    min-height: 310px;
+    min-width: root.window-min-width * 1px;
+    min-height: root.window-min-height * 1px;
+    max-width: root.window-max-width * 1px;
+    max-height: root.window-max-height * 1px;
     background: transparent;
     default-font-size: Theme.label-size;
     forward-focus: search;
@@ -443,6 +554,7 @@ export component ClipboardWindow inherits Window {
             width: parent.width;
             height: parent.height;
             padding: Theme.panel-padding;
+            padding-right: Theme.panel-padding-right;
             spacing: 10px;
 
             HorizontalLayout {
@@ -496,7 +608,7 @@ export component ClipboardWindow inherits Window {
                                     root.dismiss();
                                     return accept;
                                 }
-                                if (root.handle-filter-key(event)) {
+                                if (root.handle-resize-focus(event) || root.handle-filter-key(event)) {
                                     return accept;
                                 }
                                 if (root.navigation-direction(event) != 0) {
@@ -537,12 +649,17 @@ export component ClipboardWindow inherits Window {
                 }
             }
 
-            HorizontalLayout {
-                spacing: Theme.panel-gap;
+            panels := Rectangle {
+                private property <length> stacked-gap: 8px;
+                private property <length> horizontal-space: max(0px, self.width - Theme.panel-gap);
+                private property <length> history-height: max(0px, self.height - self.stacked-gap) * 0.63;
                 vertical-stretch: 1;
 
-                VerticalLayout {
-                    width: (parent.width - Theme.panel-gap) * 0.48;
+                history-panel := VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: root.stacked ? parent.width : round(parent.horizontal-space * root.history-share / 1px) * 1px;
+                    height: root.stacked ? parent.history-height : parent.height;
                     spacing: 8px;
 
                     if root.has-recent: VerticalLayout {
@@ -656,8 +773,46 @@ export component ClipboardWindow inherits Window {
                     }
                 }
 
-                Rectangle {
-                    horizontal-stretch: 1;
+                divider := ResizeHandle {
+                    visible: !root.stacked;
+                    x: history-panel.width;
+                    y: 0px;
+                    width: Theme.panel-gap;
+                    height: parent.height;
+                    vertical: true;
+                    label: "Ширина списка и предпросмотра";
+                    active: split-pointer.has-hover || split-pointer.pressed;
+                    adjust(direction) => {
+                        root.history-share = clamp(root.history-share + direction * 0.04, 0.28, 0.72);
+                    }
+                    other-key(event) => { return root.resize-handle-key(event); }
+
+                    split-pointer := TouchArea {
+                        private property <length> press-x;
+                        private property <float> press-share;
+                        mouse-cursor: MouseCursor.col-resize;
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                divider.focus();
+                                self.press-x = divider.x + self.mouse-x;
+                                self.press-share = root.history-share;
+                            }
+                        }
+                        moved => {
+                            if (self.pressed && panels.horizontal-space > 0px) {
+                                let distance = divider.x + self.mouse-x - self.press-x;
+                                root.history-share = clamp(self.press-share + distance / panels.horizontal-space, 0.28, 0.72);
+                            }
+                        }
+                    }
+                }
+
+                preview-panel := Rectangle {
+                    x: root.stacked ? 0px : history-panel.width + Theme.panel-gap;
+                    y: root.stacked ? history-panel.height + parent.stacked-gap : 0px;
+                    width: max(0px, parent.width - self.x);
+                    height: max(0px, parent.height - self.y);
+                    clip: true;
                     background: Theme.surface;
                     border-width: 1px;
                     border-color: Theme.border;
@@ -729,7 +884,7 @@ export component ClipboardWindow inherits Window {
                                 visible: root.file-fields.length > 0;
                                 spacing: 10px;
                                 if root.file-thumbnail.width > 0: Rectangle {
-                                    height: 104px;
+                                    height: min(104px, preview-panel.height * 0.26);
                                     background: Theme.image-background;
                                     border-radius: Theme.icon-corner;
                                     clip: true;
@@ -844,6 +999,43 @@ export component ClipboardWindow inherits Window {
         }
     }
 
+    width-handle := ResizeHandle {
+        width: 9px;
+        height: 40px;
+        x: root.width - self.width;
+        y: (root.height - self.height) / 2;
+        vertical: true;
+        label: "Ширина окна";
+        adjust(direction) => {
+            root.resize-window(round(root.width / 1px) + 24 * direction, round(root.height / 1px));
+        }
+        other-key(event) => { return root.resize-handle-key(event); }
+    }
+
+    height-handle := ResizeHandle {
+        width: 40px;
+        height: 9px;
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height;
+        label: "Высота окна";
+        adjust(direction) => {
+            root.resize-window(round(root.width / 1px), round(root.height / 1px) + 24 * direction);
+        }
+        other-key(event) => { return root.resize-handle-key(event); }
+    }
+
+    Path {
+        width: 12px;
+        height: 12px;
+        x: root.width - 14px;
+        y: root.height - 14px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Theme.border;
+        stroke-width: 1px;
+        commands: "M3 11 L11 3 M7 11 L11 7";
+    }
+
     Rectangle {
         visible: root.confirming-deletion;
         background: Theme.overlay;
@@ -917,15 +1109,14 @@ export component ClipboardWindow inherits Window {
                 }
                 return accept;
             }
-            if (root.handle-filter-key(event)) {
+            if (root.handle-resize-focus(event) || root.handle-filter-key(event)) {
                 return accept;
             }
             if (root.navigation-direction(event) != 0) {
                 root.navigate(root.navigation-direction(event));
                 return accept;
             }
-            if (event.modifiers.control
-                && (event.text == "f" || event.text == "F" || event.text == "а" || event.text == "А")) {
+            if (root.is-search-shortcut(event)) {
                 search.focus();
                 return accept;
             }
