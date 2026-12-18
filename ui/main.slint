@@ -100,45 +100,25 @@ export struct FilePreviewField {
     icon: FilePreviewIcon,
 }
 
-component FileGlyph inherits Path {
-    width: 18px;
-    height: 18px;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: Theme.accent;
-    stroke-width: 1.16px;
+component ThemedIcon inherits Image {
+    in property <color> tint;
+    colorize: tint;
+    visible: tint.alpha > 0;
+    image-fit: fill;
 }
 
-component FileKindIcon inherits Rectangle {
+component FileKindIcon inherits ThemedIcon {
     in property <FilePreviewIcon> kind;
     width: 18px;
     height: 18px;
-
-    if kind == FilePreviewIcon.image: FileGlyph {
-        commands: "M4 3.5H20Q21 3.5 21 4.5V19.5Q21 20.5 20 20.5H4Q3 20.5 3 19.5V4.5Q3 3.5 4 3.5Z M3 16L8.7 10.1 13.2 14.8 16.4 11.6 21 16.4 M17.3 7.7a1.2 1.2 0 1 1-2.4 0 1.2 1.2 0 0 1 2.4 0Z";
-    }
-    if kind == FilePreviewIcon.pdf: FileGlyph {
-        commands: "M5 10V4Q5 3 6 3H14L19 8V10 M14 3V8H19 M3 11H21Q22 11 22 12V19Q22 20 21 20H3Q2 20 2 19V12Q2 11 3 11Z";
-    }
-    if kind == FilePreviewIcon.pdf: FileGlyph {
-        stroke-width: 0.86px;
-        commands: "M5 17.5V13.6H7.2Q8.2 13.6 8.2 14.6T7.2 15.6H5 M10.5 17.5V13.6H11.7Q13.7 13.6 13.7 15.55T11.7 17.5Z M16 17.5V13.6H19.2 M16 15.5H18.5";
-    }
-    if kind == FilePreviewIcon.video: FileGlyph {
-        commands: "M4 5H20Q21 5 21 6V18Q21 19 20 19H4Q3 19 3 18V6Q3 5 4 5Z M10 8.5L16 12 10 15.5Z";
-    }
-    if kind == FilePreviewIcon.audio: FileGlyph {
-        commands: "M10 17V4L20 2V15 M10 17C10 18.5 8.2 20 6.2 20S3 19.4 3 18.2 4.8 15.2 7 15.2 10 15.9 10 17Z M20 15C20 16.5 18.2 18 16.2 18S13 17.4 13 16.2 14.8 13.2 17 13.2 20 13.9 20 15Z";
-    }
-    if kind == FilePreviewIcon.archive: FileGlyph {
-        commands: "M5 9V20H19V9 M3 4H21V9H3Z M12 9V11H14V13H12V15H14V17H12";
-    }
-    if kind == FilePreviewIcon.folder: FileGlyph {
-        commands: "M3 6H9L12 9H21V19.5H3Z";
-    }
-    if kind == FilePreviewIcon.file: FileGlyph {
-        commands: "M6 3H14L19 8V20Q19 21 18 21H6Q5 21 5 20V4Q5 3 6 3Z M14 3V8H19";
-    }
+    tint: Theme.accent;
+    source: kind == FilePreviewIcon.image ? @image-url("../assets/file-image.svg")
+        : kind == FilePreviewIcon.pdf ? @image-url("../assets/file-pdf.svg")
+        : kind == FilePreviewIcon.video ? @image-url("../assets/file-video.svg")
+        : kind == FilePreviewIcon.audio ? @image-url("../assets/file-audio.svg")
+        : kind == FilePreviewIcon.archive ? @image-url("../assets/file-archive.svg")
+        : kind == FilePreviewIcon.folder ? @image-url("../assets/file-folder.svg")
+        : @image-url("../assets/file.svg");
 }
 
 export struct ThumbnailStrip {
@@ -149,29 +129,22 @@ export struct ThumbnailStrip {
 component PinGlyph inherits Rectangle {
     in property <bool> pinned;
     in property <bool> hovered;
-    private property <brush> glyph-color: pinned ? Theme.pin-active : hovered ? Theme.accent : Theme.muted;
+    private property <color> glyph-color: pinned ? Theme.pin-active : hovered ? Theme.accent : Theme.muted;
     width: Theme.pin-size;
     height: Theme.pin-size;
 
-    Path {
-        viewbox-width: 24;
-        viewbox-height: 24;
-        stroke: root.pinned ? Theme.pin-needle : root.glyph-color;
-        stroke-width: 1.1px;
-        stroke-line-cap: round;
-        commands: "M14.66 16.23 L17.32 20.47";
+    ThemedIcon {
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("../assets/pin-needle.svg");
+        tint: root.pinned ? Theme.pin-needle : root.glyph-color;
     }
 
-    Path {
-        viewbox-width: 24;
-        viewbox-height: 24;
-        stroke: root.glyph-color;
-        stroke-width: 1.1px;
-        fill: root.pinned ? root.glyph-color : transparent;
-        commands: "M3.82 6.51 L10.60 2.25 Q11.45 1.72 11.98 2.57 L12.94 4.09 Q13.47 4.94 12.62 5.47"
-            + " L11.77 6.00 L14.01 9.56 L18.65 10.18 Q19.43 10.29 19.91 11.05 L20.76 12.40 L8.56 20.06"
-            + " L7.71 18.71 Q7.23 17.95 7.48 17.20 L8.93 12.75 L6.69 9.19 L5.85 9.73"
-            + " Q5.00 10.26 4.47 9.41 L3.51 7.89 Q2.98 7.04 3.82 6.51 Z";
+    ThemedIcon {
+        width: parent.width;
+        height: parent.height;
+        source: root.pinned ? @image-url("../assets/pin-filled.svg") : @image-url("../assets/pin-outline.svg");
+        tint: root.glyph-color;
     }
 }
 
@@ -202,17 +175,12 @@ component ActionButton inherits Rectangle {
             hovered: pointer.has-hover;
             y: (parent.height - self.height) / 2;
         }
-        if root.glyph == ActionIcon.preview: Path {
+        if root.glyph == ActionIcon.preview: ThemedIcon {
             width: 18px;
             height: 18px;
             y: (parent.height - self.height) / 2;
-            viewbox-width: 20;
-            viewbox-height: 20;
-            stroke: root.active || pointer.has-hover ? Theme.accent : Theme.muted;
-            stroke-width: 1.3px;
-            stroke-line-cap: round;
-            commands: "M4 3 H16 Q18 3 18 5 V15 Q18 17 16 17 H4 Q2 17 2 15 V5 Q2 3 4 3 Z"
-                + (root.active ? " M12 3 V17 M15 7 V13" : " M12 5 V7 M12 9 V11 M12 13 V15");
+            source: root.active ? @image-url("../assets/preview-visible.svg") : @image-url("../assets/preview-hidden.svg");
+            tint: root.active || pointer.has-hover ? Theme.accent : Theme.muted;
         }
         if root.label != "": Text {
             text: root.label;
@@ -308,27 +276,21 @@ component HistoryRow inherits Rectangle {
             horizontal-alignment: center;
             vertical-alignment: center;
         }
-        if entry.file-group: Path {
+        if entry.file-group: ThemedIcon {
             width: 16px;
             height: 16px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            viewbox-width: 16;
-            viewbox-height: 16;
-            stroke: Theme.accent;
-            stroke-width: 1.15px;
-            commands: "M 2 4 H 6 L 8 6 H 14 V 13 H 2 Z";
+            source: @image-url("../assets/history-folder.svg");
+            tint: Theme.accent;
         }
-        if entry.image-key != "" && !root.has-thumbnail: Path {
+        if entry.image-key != "" && !root.has-thumbnail: ThemedIcon {
             width: 16px;
             height: 16px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            viewbox-width: 16;
-            viewbox-height: 16;
-            stroke: Theme.accent;
-            stroke-width: 1.15px;
-            commands: "M 2 2 H 14 V 14 H 2 Z M 2 11 L 6 7 L 9 10 L 11 8 L 14 11 M 11 5 h 1";
+            source: @image-url("../assets/history-image.svg");
+            tint: Theme.accent;
         }
         if root.has-thumbnail: Image {
             width: parent.width;
@@ -725,17 +687,13 @@ export component ClipboardWindow inherits Window {
                         clicked => { search.focus(); }
                     }
 
-                    Path {
+                    ThemedIcon {
                         x: Theme.search-padding;
                         y: (parent.height - self.height) / 2;
                         width: Theme.search-icon-size;
                         height: Theme.search-icon-size;
-                        viewbox-width: 16;
-                        viewbox-height: 16;
-                        stroke: search.has-focus ? Theme.accent : Theme.muted;
-                        stroke-width: 1.5px;
-                        stroke-line-cap: round;
-                        commands: "M 11 6.5 A 4.5 4.5 0 1 1 2 6.5 A 4.5 4.5 0 1 1 11 6.5 M 10 10 L 14 14";
+                        source: @image-url("../assets/search.svg");
+                        tint: search.has-focus ? Theme.accent : Theme.muted;
                     }
 
                     Rectangle {
@@ -858,17 +816,13 @@ export component ClipboardWindow inherits Window {
                         accessible-label: "Последний выбранный: " + root.recent-entry.summary;
                         accessible-action-default => { root.copy-recent(); }
 
-                        Path {
+                        ThemedIcon {
                             x: 0px;
                             y: 0px;
                             width: Theme.row-corner;
                             height: parent.height;
-                            viewbox-width: 8;
-                            viewbox-height: 62;
-                            fill: Theme.accent;
-                            commands: "M6.27 .19 A8 8 0 0 0 0 8 V54 A8 8 0 0 0 6.27 61.81"
-                                + " A1 1 0 0 0 6.70 59.86 A6 6 0 0 1 2 54 V8"
-                                + " A6 6 0 0 1 6.70 2.14 A1 1 0 0 0 6.27 .19 Z";
+                            source: @image-url("../assets/recent-accent.svg");
+                            tint: Theme.accent;
                         }
 
                         VerticalLayout {
@@ -1254,16 +1208,13 @@ export component ClipboardWindow inherits Window {
         other-key(event) => { return root.resize-handle-key(event); }
     }
 
-    Path {
+    ThemedIcon {
         width: 12px;
         height: 12px;
         x: root.width - 14px;
         y: root.height - 14px;
-        viewbox-width: 12;
-        viewbox-height: 12;
-        stroke: Theme.border;
-        stroke-width: 1px;
-        commands: "M3 11 L11 3 M7 11 L11 7";
+        source: @image-url("../assets/resize-corner.svg");
+        tint: Theme.border;
     }
 
     Rectangle {
