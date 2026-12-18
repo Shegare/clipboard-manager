@@ -74,6 +74,20 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         notify(Event::History(storage::Event::Unavailable));
     }
     let recorder = storage.as_ref().ok().map(storage::Worker::recorder);
+    let preview_visibility_initialized = Rc::new(Cell::new(false));
+    let toggle_preview_window = window.as_weak();
+    let toggle_preview_recorder = recorder.clone();
+    let toggle_preview_initialized = preview_visibility_initialized.clone();
+    window.on_toggle_preview(move || {
+        if let Some(window) = toggle_preview_window.upgrade() {
+            toggle_preview_initialized.set(true);
+            let visible = !window.get_preview_visible();
+            window.set_preview_visible(visible);
+            if let Some(recorder) = &toggle_preview_recorder {
+                recorder.set_preview_visible(visible);
+            }
+        }
+    });
     let clipboard_recorder = recorder.clone();
     let notify_preview = notify.clone();
     let notify_thumbnail = notify.clone();
@@ -133,6 +147,15 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         };
         for event in receiver.try_iter() {
             match event {
+                Event::History(storage::Event::PreviewVisibilityLoaded(visible)) => {
+                    // A click can arrive before the asynchronous database load completes.
+                    if !preview_visibility_initialized.replace(true) {
+                        window.set_preview_visible(visible);
+                    }
+                }
+                Event::History(storage::Event::PreviewVisibilitySaveFailed) => {
+                    window.set_error_message("Не удалось сохранить состояние предпросмотра".into());
+                }
                 Event::History(storage::Event::Loaded(snapshot)) => {
                     window.invoke_cancel_reorder();
                     event_history

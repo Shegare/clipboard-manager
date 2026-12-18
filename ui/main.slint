@@ -336,7 +336,7 @@ export component ClipboardWindow inherits Window {
     in property <bool> has-recent;
     in property <bool> recent-selected;
     private property <bool> stacked: panels.width <= 480px;
-    private property <bool> preview-visible: true;
+    in property <bool> preview-visible: true;
     private property <bool> show-divider: root.preview-visible && !root.stacked;
     private property <bool> show-times: panels.width > 315px;
     private property <float> history-share: 0.48;
@@ -383,6 +383,7 @@ export component ClipboardWindow inherits Window {
     callback copy-recent;
     callback delete-selection;
     callback toggle-pin(int);
+    callback toggle-preview;
     callback reorder-rows(int, int);
     callback finish-deletion(bool);
     callback refresh-dates;
@@ -407,7 +408,6 @@ export component ClipboardWindow inherits Window {
         root.cancel-reorder();
         root.reset-history-scroll();
         root.history-share = 0.48;
-        root.preview-visible = true;
         search.focus();
     }
 
@@ -738,7 +738,7 @@ export component ClipboardWindow inherits Window {
                     accessible-label: root.preview-visible ? "Скрыть предпросмотр" : "Показать предпросмотр";
                     accessible-checkable: true;
                     accessible-checked: self.active;
-                    clicked => { root.preview-visible = !root.preview-visible; }
+                    clicked => { root.toggle-preview(); }
                 }
             }
 

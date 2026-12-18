@@ -51,12 +51,15 @@ diesel::table! {
     history_state (id) {
         id -> Integer,
         last_selected_id -> Nullable<BigInt>,
+        preview_visible -> Bool,
     }
 }
 
 pub enum Event {
     Loaded(Snapshot),
     Changed(Change),
+    PreviewVisibilityLoaded(bool),
+    PreviewVisibilitySaveFailed,
     Unavailable,
 }
 
@@ -83,6 +86,7 @@ enum Request {
     },
     Copied(i64, i64),
     TogglePin(i64),
+    SetPreviewVisible(bool),
     Reorder(Reorder),
     Delete {
         id: i64,
@@ -109,6 +113,10 @@ impl Recorder {
 
     pub fn toggle_pin(&self, id: i64) {
         let _ = self.0.send(Request::TogglePin(id));
+    }
+
+    pub fn set_preview_visible(&self, visible: bool) {
+        let _ = self.0.send(Request::SetPreviewVisible(visible));
     }
 
     pub fn reorder(&self, reorder: Reorder) {
@@ -159,6 +167,7 @@ impl Drop for Worker {
 fn run(requests: Receiver<Request>, notify: &impl Fn(Event)) -> StorageResult<()> {
     let mut store = Store::open(&history_path()?, LIMITS)?;
     let mut version = store.data_version()?;
+    notify(Event::PreviewVisibilityLoaded(store.preview_visible()?));
     notify(Event::Loaded(store.load()?));
     loop {
         let result = match requests.recv_timeout(Duration::from_secs(1)) {
@@ -174,6 +183,13 @@ fn run(requests: Receiver<Request>, notify: &impl Fn(Event)) -> StorageResult<()
             },
             Ok(Request::Copied(id, time)) => store.touch(id, time),
             Ok(Request::TogglePin(id)) => store.toggle_pin(id),
+            Ok(Request::SetPreviewVisible(visible)) => {
+                if let Err(error) = store.set_preview_visible(visible) {
+                    eprintln!("clipboard-manager: Failed to save preview visibility: {error}");
+                    notify(Event::PreviewVisibilitySaveFailed);
+                }
+                continue;
+            }
             Ok(Request::Reorder(reorder)) => store.reorder(reorder),
             Ok(Request::Delete { id, confirmed }) => store.delete(id, confirmed),
             Err(RecvTimeoutError::Timeout) => Ok(None),
@@ -340,6 +356,20 @@ impl Store {
         diesel::sql_query("PRAGMA data_version")
             .get_result::<Version>(&mut self.db)
             .map(|version| version.data_version)
+    }
+
+    fn preview_visible(&mut self) -> QueryResult<bool> {
+        history_state::table
+            .find(1)
+            .select(history_state::preview_visible)
+            .first(&mut self.db)
+    }
+
+    fn set_preview_visible(&mut self, visible: bool) -> QueryResult<()> {
+        diesel::update(history_state::table.find(1))
+            .set(history_state::preview_visible.eq(visible))
+            .execute(&mut self.db)?;
+        Ok(())
     }
 
     fn record(
@@ -665,6 +695,8 @@ mod tests {
     use std::ffi::OsStr;
     use std::os::unix::fs::MetadataExt;
 
+    use diesel::migration::MigrationVersion;
+
     use super::*;
     use crate::history::History;
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
@@ -675,6 +707,53 @@ mod tests {
             .write_image(samples, 1, 1, color)
             .unwrap();
         bytes
+    }
+
+    fn revert_to(db: &mut SqliteConnection, version: &str) {
+        let version = MigrationVersion::from(version);
+        for applied in db.applied_migrations().unwrap() {
+            if applied > version {
+                assert_eq!(db.revert_last_migration(MIGRATIONS).unwrap(), applied);
+            }
+        }
+    }
+
+    #[test]
+    fn preview_visibility_defaults_to_shown_and_survives_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.db");
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        store
+            .record("Сохранённая запись".into(), 10, false)
+            .unwrap();
+        store.toggle_pin(1).unwrap();
+        store.touch(1, 20).unwrap();
+        revert_to(&mut store.db, "0007");
+        drop(store);
+
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        assert!(store.preview_visible().unwrap());
+        store.set_preview_visible(false).unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path, LIMITS).unwrap();
+        assert!(!store.preview_visible().unwrap());
+        let snapshot = store.load().unwrap();
+        assert_eq!(snapshot.recent_id, Some(1));
+        let [entry] = snapshot.entries.as_slice() else {
+            panic!("expected one preserved history entry");
+        };
+        assert_eq!((entry.id, entry.copied_at, entry.pinned), (1, 20, true));
+        assert_eq!(text_in(entry), "Сохранённая запись");
+        store.set_preview_visible(true).unwrap();
+        drop(store);
+
+        assert!(
+            Store::open(&path, LIMITS)
+                .unwrap()
+                .preview_visible()
+                .unwrap()
+        );
     }
 
     #[test]
@@ -688,7 +767,7 @@ mod tests {
         let image = png(&[10, 30, 50], ExtendedColorType::Rgb8);
         store.record_image(&image, 20, false).unwrap();
         store.toggle_pin(2).unwrap();
-        store.db.revert_last_migration(MIGRATIONS).unwrap();
+        revert_to(&mut store.db, "0006");
         drop(store);
 
         let mut store = Store::open(&path, LIMITS).unwrap();
@@ -711,6 +790,7 @@ mod tests {
         assert_eq!(copied.recent_id, Some(3));
         let reversed: Arc<[PathBuf]> = paths.iter().rev().cloned().collect();
         store.record_files(reversed.clone(), 60, false).unwrap();
+        revert_to(&mut store.db, "0007");
         assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
         drop(store);
 
@@ -773,8 +853,7 @@ mod tests {
             .unwrap()
             .added
             .unwrap();
-        store.db.revert_last_migration(MIGRATIONS).unwrap();
-        store.db.revert_last_migration(MIGRATIONS).unwrap();
+        revert_to(&mut store.db, "0005");
         drop(store);
 
         let mut store = Store::open(&path, LIMITS).unwrap();
@@ -928,9 +1007,7 @@ mod tests {
         let text = "  первая строка\n\tвторая\0строка  ";
         {
             let mut store = Store::open(&path, LIMITS).unwrap();
-            for _ in 0..6 {
-                store.db.revert_last_migration(MIGRATIONS).unwrap();
-            }
+            revert_to(&mut store.db, "0001");
             for (entry_id, value, added, copied) in [
                 (1_i64, text, 10_i64, 50_i64),
                 (2, "B", 20, 20),
@@ -1012,9 +1089,7 @@ mod tests {
         assert_eq!(copied.copied, Some((new_id, 50)));
 
         // Downgrading would reintroduce the old uniqueness rule. Keep all rows on failure.
-        for _ in 0..5 {
-            store.db.revert_last_migration(MIGRATIONS).unwrap();
-        }
+        revert_to(&mut store.db, "0002");
         assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
         drop(store);
         let mut store = Store::open(&path, LIMITS).unwrap();
@@ -1055,9 +1130,7 @@ mod tests {
         }
         store.toggle_pin(2).unwrap();
         store.toggle_pin(4).unwrap();
-        store.db.revert_last_migration(MIGRATIONS).unwrap();
-        store.db.revert_last_migration(MIGRATIONS).unwrap();
-        store.db.revert_last_migration(MIGRATIONS).unwrap();
+        revert_to(&mut store.db, "0004");
         drop(store);
 
         let mut store = Store::open(&path, LIMITS).unwrap();
