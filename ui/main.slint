@@ -20,9 +20,53 @@ export struct HistoryThumbnail {
     source: image,
 }
 
+export enum FilePreviewIcon { none, image, pdf, video, audio, archive, folder, file }
+
 export struct FilePreviewField {
     label: string,
     value: string,
+    icon: FilePreviewIcon,
+}
+
+component FileGlyph inherits Path {
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: Theme.accent;
+    stroke-width: 1.16px;
+}
+
+component FileKindIcon inherits Rectangle {
+    in property <FilePreviewIcon> kind;
+    width: 18px;
+    height: 18px;
+
+    if kind == FilePreviewIcon.image: FileGlyph {
+        commands: "M4 3.5H20Q21 3.5 21 4.5V19.5Q21 20.5 20 20.5H4Q3 20.5 3 19.5V4.5Q3 3.5 4 3.5Z M3 16L8.7 10.1 13.2 14.8 16.4 11.6 21 16.4 M17.3 7.7a1.2 1.2 0 1 1-2.4 0 1.2 1.2 0 0 1 2.4 0Z";
+    }
+    if kind == FilePreviewIcon.pdf: FileGlyph {
+        commands: "M5 10V4Q5 3 6 3H14L19 8V10 M14 3V8H19 M3 11H21Q22 11 22 12V19Q22 20 21 20H3Q2 20 2 19V12Q2 11 3 11Z";
+    }
+    if kind == FilePreviewIcon.pdf: FileGlyph {
+        stroke-width: 0.86px;
+        commands: "M5 17.5V13.6H7.2Q8.2 13.6 8.2 14.6T7.2 15.6H5 M10.5 17.5V13.6H11.7Q13.7 13.6 13.7 15.55T11.7 17.5Z M16 17.5V13.6H19.2 M16 15.5H18.5";
+    }
+    if kind == FilePreviewIcon.video: FileGlyph {
+        commands: "M4 5H20Q21 5 21 6V18Q21 19 20 19H4Q3 19 3 18V6Q3 5 4 5Z M10 8.5L16 12 10 15.5Z";
+    }
+    if kind == FilePreviewIcon.audio: FileGlyph {
+        commands: "M10 17V4L20 2V15 M10 17C10 18.5 8.2 20 6.2 20S3 19.4 3 18.2 4.8 15.2 7 15.2 10 15.9 10 17Z M20 15C20 16.5 18.2 18 16.2 18S13 17.4 13 16.2 14.8 13.2 17 13.2 20 13.9 20 15Z";
+    }
+    if kind == FilePreviewIcon.archive: FileGlyph {
+        commands: "M5 9V20H19V9 M3 4H21V9H3Z M12 9V11H14V13H12V15H14V17H12";
+    }
+    if kind == FilePreviewIcon.folder: FileGlyph {
+        commands: "M3 6H9L12 9H21V19.5H3Z";
+    }
+    if kind == FilePreviewIcon.file: FileGlyph {
+        commands: "M6 3H14L19 8V20Q19 21 18 21H6Q5 21 5 20V4Q5 3 6 3Z M14 3V8H19";
+    }
 }
 
 export struct ThumbnailStrip {
@@ -700,23 +744,35 @@ export component ClipboardWindow inherits Window {
                                 file-details := ListView {
                                     horizontal-scrollbar-policy: always-off;
                                     for field in root.file-fields: Rectangle {
-                                        height: field-label.preferred-height
+                                        property <bool> has-icon: field.icon != FilePreviewIcon.none;
+                                        property <length> label-height: max(has-icon ? 18px : 0px, field-label.preferred-height);
+                                        height: label-height
                                             + (field.value == "" ? 0px : field-value.preferred-height + 2px)
                                             + 8px;
-                                        field-label := Caption {
+                                        if field.icon != FilePreviewIcon.none: FileKindIcon {
+                                            x: 0px;
                                             y: 0px;
-                                            width: parent.width;
+                                            kind: field.icon;
+                                        }
+                                        field-label := Text {
+                                            y: (parent.label-height - self.height) / 2;
+                                            x: parent.has-icon ? 26px : 0px;
+                                            width: parent.width - self.x;
                                             height: self.preferred-height;
                                             text: field.label;
+                                            color: parent.has-icon ? Theme.text : Theme.muted;
+                                            font-size: parent.has-icon ? Theme.label-size : Theme.caption-size;
+                                            font-weight: parent.has-icon ? 400 : 600;
                                             wrap: word-wrap;
                                         }
                                         field-value := Text {
                                             visible: field.value != "";
-                                            width: parent.width;
+                                            x: field-label.x;
+                                            width: field-label.width;
                                             height: self.preferred-height;
-                                            y: field-label.height + 2px;
+                                            y: parent.label-height + 2px;
                                             text: field.value;
-                                            color: Theme.text;
+                                            color: parent.has-icon ? Theme.muted : Theme.text;
                                             wrap: word-wrap;
                                         }
                                     }

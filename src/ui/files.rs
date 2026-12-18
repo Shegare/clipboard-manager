@@ -9,8 +9,8 @@ use slint::SharedString;
 use crate::clipboard::files::accessible_metadata;
 use crate::storage::MAX_PNG_BYTES;
 
-use super::FilePreviewField;
 use super::pictures::{MAX_DECODE_BYTES, Pixels, pixel_buffer};
+use super::{FilePreviewField, FilePreviewIcon};
 
 pub(super) struct Details {
     pub fields: Vec<FilePreviewField>,
@@ -23,17 +23,50 @@ pub(super) fn load(paths: &[PathBuf], current: impl Fn() -> bool) -> Details {
     }
 
     let fields = std::iter::once(field(format!("Группа файлов ({})", paths.len()), ""))
-        .chain(paths.iter().take_while(|_| current()).map(|path| {
-            let kind = match accessible_metadata(path) {
-                Ok(metadata) => file_kind(path, &metadata),
-                Err(_) => "Файл недоступен".into(),
-            };
-            field(name(path), kind)
-        }))
+        .chain(
+            paths
+                .iter()
+                .take_while(|_| current())
+                .map(|path| group_item(path)),
+        )
         .collect();
     Details {
         fields,
         thumbnail: None,
+    }
+}
+
+fn group_item(path: &Path) -> FilePreviewField {
+    let metadata = accessible_metadata(path);
+    let icon = if metadata.as_ref().is_ok_and(|metadata| metadata.is_dir()) {
+        FilePreviewIcon::Folder
+    } else {
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        match extension.to_ascii_lowercase().as_str() {
+            "apng" | "avif" | "bmp" | "gif" | "heic" | "heif" | "ico" | "jpeg" | "jpg" | "jxl"
+            | "png" | "svg" | "tif" | "tiff" | "webp" => FilePreviewIcon::Image,
+            "pdf" => FilePreviewIcon::Pdf,
+            "avi" | "m4v" | "mkv" | "mov" | "mp4" | "mpeg" | "mpg" | "ogv" | "webm" | "wmv" => {
+                FilePreviewIcon::Video
+            }
+            "aac" | "aif" | "aiff" | "flac" | "m4a" | "mp3" | "oga" | "ogg" | "opus" | "wav"
+            | "wma" => FilePreviewIcon::Audio,
+            "7z" | "bz2" | "gz" | "rar" | "tar" | "tbz" | "tbz2" | "tgz" | "txz" | "xz" | "zip"
+            | "zst" => FilePreviewIcon::Archive,
+            _ => FilePreviewIcon::File,
+        }
+    };
+    FilePreviewField {
+        label: name(path),
+        value: if metadata.is_ok() {
+            "".into()
+        } else {
+            "Файл недоступен".into()
+        },
+        icon,
     }
 }
 
@@ -59,6 +92,7 @@ fn field(label: impl Into<SharedString>, value: impl Into<SharedString>) -> File
     FilePreviewField {
         label: label.into(),
         value: value.into(),
+        icon: FilePreviewIcon::None,
     }
 }
 
@@ -165,17 +199,38 @@ mod tests {
         File::create(&video).unwrap().set_len(10 << 30).unwrap();
         let preview = load(&[video.clone(), folder, missing], || true);
         assert_eq!(preview.fields[0].label, "Группа файлов (3)");
-        assert_eq!(
-            (
-                preview.fields[1].label.as_str(),
-                preview.fields[1].value.as_str()
-            ),
-            ("видео.mkv", "Файл MKV")
-        );
-        assert_eq!(preview.fields[2].value, "Папка");
+        assert_eq!(preview.fields[0].icon, FilePreviewIcon::None);
+        assert_eq!(preview.fields[1].label, "видео.mkv");
+        assert_eq!(preview.fields[1].icon, FilePreviewIcon::Video);
+        assert!(preview.fields[1].value.is_empty());
+        assert_eq!(preview.fields[2].icon, FilePreviewIcon::Folder);
+        assert!(preview.fields[2].value.is_empty());
         assert_eq!(preview.fields[3].value, "Файл недоступен");
         let preview = load(&[video], || true);
         assert_eq!(preview.fields[2].value, "10 ГиБ");
         assert!(preview.thumbnail.is_none());
+    }
+
+    #[test]
+    fn group_uses_file_type_icons_without_repeating_the_extensions() {
+        let directory = tempfile::tempdir().unwrap();
+        let samples = [
+            ("снимок.GiF", FilePreviewIcon::Image),
+            ("отчёт.PDF", FilePreviewIcon::Pdf),
+            ("запись.FLAC", FilePreviewIcon::Audio),
+            ("папка.TAR.GZ", FilePreviewIcon::Archive),
+            ("неизвестный", FilePreviewIcon::File),
+        ];
+        let paths = samples.each_ref().map(|(name, _)| {
+            let path = directory.path().join(name);
+            File::create(&path).unwrap();
+            path
+        });
+        let preview = load(&paths, || true);
+        for (row, (name, icon)) in preview.fields[1..].iter().zip(samples) {
+            assert_eq!(row.label, name);
+            assert_eq!(row.icon, icon);
+            assert!(row.value.is_empty());
+        }
     }
 }
