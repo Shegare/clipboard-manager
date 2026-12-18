@@ -1,0 +1,34 @@
+history-title = История
+history-search = Поиск по истории
+history-pinned = Закреплённые
+history-pin = Закрепить запись
+history-unpin = Снять закрепление
+history-reorder-handle = Ручка перемещения
+history-recent = Последний выбранный
+history-recent-description = Последний выбранный: { $summary }
+history-no-results = Ничего не найдено
+history-no-pinned = Нет закреплённых записей
+history-empty = История пуста
+history-delete-pinned = Удалить закреплённую запись?
+history-delete = Удалить
+history-unavailable = Не удалось сохранить или загрузить историю
+history-image = Изображение
+history-file-group = Группа файлов ({ $count })
+
+# The time format is a strftime pattern.
+history-time-format = %H:%M
+history-time-yesterday = Вчера, { $time }
+history-time-this-year = { $day } { $month }, { $time }
+history-time-older = { $day }.{ $month }.{ $year }, { $time }
+history-month-jan = янв.
+history-month-feb = февр.
+history-month-mar = мар.
+history-month-apr = апр.
+history-month-may = мая
+history-month-jun = июня
+history-month-jul = июля
+history-month-aug = авг.
+history-month-sep = сент.
+history-month-oct = окт.
+history-month-nov = нояб.
+history-month-dec = дек.

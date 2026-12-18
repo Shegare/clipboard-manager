@@ -1,3 +1,6 @@
+[General]
+language = "en-US"
+
 [Palette]
 background = "#000000"
 surface = "#04100f"

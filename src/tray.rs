@@ -6,10 +6,12 @@ use ksni::menu::StandardItem;
 use ksni::{MenuItem, ToolTip, Tray};
 
 use crate::ipc::Command;
+use crate::locale::Locale;
 
 pub fn start(
     window_visible: bool,
     visibility_changes: Receiver<bool>,
+    locale: Locale,
     dispatch: impl Fn(Command) + Send + 'static,
 ) {
     if let Err(error) = thread::Builder::new()
@@ -18,6 +20,7 @@ pub fn start(
             let tray = ClipboardTray {
                 dispatch,
                 window_visible,
+                locale,
             };
             let handle = match tray.assume_sni_available(true).spawn() {
                 Ok(handle) => handle,
@@ -44,6 +47,7 @@ pub fn start(
 struct ClipboardTray<F> {
     dispatch: F,
     window_visible: bool,
+    locale: Locale,
 }
 
 impl<F: Fn(Command) + Send + 'static> Tray for ClipboardTray<F> {
@@ -52,7 +56,7 @@ impl<F: Fn(Command) + Send + 'static> Tray for ClipboardTray<F> {
     }
 
     fn title(&self) -> String {
-        "Менеджер буфера обмена".into()
+        self.locale.get_string("app-title")
     }
 
     fn icon_name(&self) -> String {
@@ -71,20 +75,20 @@ impl<F: Fn(Command) + Send + 'static> Tray for ClipboardTray<F> {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let visibility_label = if self.window_visible {
-            "Скрыть"
+        let visibility_key = if self.window_visible {
+            "tray-hide"
         } else {
-            "Показать"
+            "tray-show"
         };
         vec![
             StandardItem {
-                label: visibility_label.into(),
+                label: self.locale.get_string(visibility_key),
                 activate: Box::new(|tray: &mut Self| (tray.dispatch)(Command::Toggle)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Выход".into(),
+                label: self.locale.get_string("tray-quit"),
                 activate: Box::new(|tray: &mut Self| (tray.dispatch)(Command::Quit)),
                 ..Default::default()
             }
@@ -105,6 +109,7 @@ mod tests {
         let mut tray = ClipboardTray {
             dispatch: move |command| commands.send(command).unwrap(),
             window_visible: false,
+            locale: Locale::Russian,
         };
 
         tray.activate(0, 0);
@@ -131,5 +136,16 @@ mod tests {
                 Command::Quit
             ]
         );
+
+        tray.locale = Locale::English;
+        assert_eq!(tray.title(), "Clipboard Manager");
+        for (visible, visibility_label) in [(false, "Show"), (true, "Hide")] {
+            tray.window_visible = visible;
+            let labels = tray.menu().into_iter().map(|item| match item {
+                MenuItem::Standard(item) => item.label,
+                _ => panic!("Expected a standard tray menu item"),
+            });
+            assert!(labels.eq([visibility_label, "Quit"]));
+        }
     }
 }

@@ -1,0 +1,34 @@
+history-title = History
+history-search = Search history
+history-pinned = Pinned
+history-pin = Pin entry
+history-unpin = Unpin entry
+history-reorder-handle = Reorder handle
+history-recent = Last selected
+history-recent-description = Last selected: { $summary }
+history-no-results = No results
+history-no-pinned = No pinned entries
+history-empty = History is empty
+history-delete-pinned = Delete pinned entry?
+history-delete = Delete
+history-unavailable = Could not save or load history
+history-image = Image
+history-file-group = File group ({ $count })
+
+# The time format is a strftime pattern.
+history-time-format = %-I:%M %p
+history-time-yesterday = Yesterday, { $time }
+history-time-this-year = { $month } { $day }, { $time }
+history-time-older = { $month }/{ $day }/{ $year }, { $time }
+history-month-jan = Jan
+history-month-feb = Feb
+history-month-mar = Mar
+history-month-apr = Apr
+history-month-may = May
+history-month-jun = Jun
+history-month-jul = Jul
+history-month-aug = Aug
+history-month-sep = Sep
+history-month-oct = Oct
+history-month-nov = Nov
+history-month-dec = Dec

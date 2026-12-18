@@ -8,6 +8,7 @@ use slint::SharedString;
 
 use crate::clipboard::files::accessible_metadata;
 use crate::config::Dev;
+use crate::locale::Locale;
 use crate::storage::limited_reader;
 
 use super::pictures::{Pixels, pixel_buffer};
@@ -18,26 +19,34 @@ pub(super) struct Details {
     pub thumbnail: Option<Pixels>,
 }
 
-pub(super) fn load(paths: &[PathBuf], dev: Dev, current: impl Fn() -> bool) -> Details {
+pub(super) fn load(
+    paths: &[PathBuf],
+    dev: Dev,
+    locale: Locale,
+    current: impl Fn() -> bool,
+) -> Details {
     if let [path] = paths {
-        return single(path, dev);
+        return single(path, dev, locale);
     }
 
-    let fields = std::iter::once(field(format!("Группа файлов ({})", paths.len()), ""))
-        .chain(
-            paths
-                .iter()
-                .take_while(|_| current())
-                .map(|path| group_item(path)),
-        )
-        .collect();
+    let fields = std::iter::once(field(
+        locale.get_string_with_args("history-file-group", [("count", paths.len().into())]),
+        "",
+    ))
+    .chain(
+        paths
+            .iter()
+            .take_while(|_| current())
+            .map(|path| group_item(path, locale)),
+    )
+    .collect();
     Details {
         fields,
         thumbnail: None,
     }
 }
 
-fn group_item(path: &Path) -> FilePreviewField {
+fn group_item(path: &Path, locale: Locale) -> FilePreviewField {
     let metadata = accessible_metadata(path);
     let icon = if metadata.as_ref().is_ok_and(|metadata| metadata.is_dir()) {
         FilePreviewIcon::Folder
@@ -65,27 +74,38 @@ fn group_item(path: &Path) -> FilePreviewField {
         value: if metadata.is_ok() {
             "".into()
         } else {
-            "Файл недоступен".into()
+            locale.get_string("preview-file-unavailable").into()
         },
         icon,
     }
 }
 
-fn single(path: &Path, dev: Dev) -> Details {
+fn single(path: &Path, dev: Dev, locale: Locale) -> Details {
     let metadata = accessible_metadata(path).ok();
     let kind = match &metadata {
-        Some(metadata) => field("Тип", file_kind(path, metadata)),
-        None => field("Файл недоступен", ""),
+        Some(metadata) => field(
+            locale.get_string("preview-file-type"),
+            file_kind(path, metadata, locale),
+        ),
+        None => field(locale.get_string("preview-file-unavailable"), ""),
     };
     let file_size = metadata
         .filter(Metadata::is_file)
         .map(|metadata| metadata.len());
     let parent = path.parent().unwrap_or(path);
     let fields = [
-        Some(field("Имя", name(path))),
+        Some(field(locale.get_string("preview-file-name"), name(path))),
         Some(kind),
-        file_size.map(|size| field("Размер", format_size(size))),
-        Some(field("Расположение", parent.to_string_lossy().as_ref())),
+        file_size.map(|size| {
+            field(
+                locale.get_string("preview-file-size"),
+                format_size(size, locale),
+            )
+        }),
+        Some(field(
+            locale.get_string("preview-file-location"),
+            parent.to_string_lossy().as_ref(),
+        )),
     ]
     .into_iter()
     .flatten()
@@ -110,31 +130,48 @@ fn name(path: &Path) -> SharedString {
         .into()
 }
 
-fn file_kind(path: &Path, metadata: &Metadata) -> SharedString {
+fn file_kind(path: &Path, metadata: &Metadata, locale: Locale) -> String {
     if metadata.is_dir() {
-        return "Папка".into();
+        return locale.get_string("preview-file-folder");
     }
     match path.extension() {
-        Some(extension) => format!("Файл {}", extension.to_string_lossy().to_uppercase()).into(),
-        None => "Файл".into(),
+        Some(extension) => locale.get_string_with_args(
+            "preview-file-kind-with-extension",
+            [(
+                "extension",
+                extension.to_string_lossy().to_uppercase().into(),
+            )],
+        ),
+        None => locale.get_string("preview-file-kind"),
     }
 }
 
-fn format_size(size: u64) -> String {
-    for (unit, bytes) in [
-        ("ЭиБ", 1 << 60),
-        ("ПиБ", 1 << 50),
-        ("ТиБ", 1 << 40),
-        ("ГиБ", 1 << 30),
-        ("МиБ", 1 << 20),
-        ("КиБ", 1 << 10),
-    ] {
-        if size >= bytes {
-            let number = format!("{:.1}", size as f64 / bytes as f64);
-            return format!("{} {unit}", number.trim_end_matches(".0").replace('.', ","));
-        }
-    }
-    format!("{size} Б")
+fn format_size(size: u64, locale: Locale) -> String {
+    let (unit, bytes) = [
+        ("preview-unit-eib", 1 << 60),
+        ("preview-unit-pib", 1 << 50),
+        ("preview-unit-tib", 1 << 40),
+        ("preview-unit-gib", 1 << 30),
+        ("preview-unit-mib", 1 << 20),
+        ("preview-unit-kib", 1 << 10),
+    ]
+    .into_iter()
+    .find(|&(_, bytes)| size >= bytes)
+    .unwrap_or(("preview-unit-byte", 1));
+    let number = if bytes == 1 {
+        size.to_string()
+    } else {
+        format!("{:.1}", size as f64 / bytes as f64)
+            .trim_end_matches(".0")
+            .replace('.', &locale.get_string("preview-decimal-separator"))
+    };
+    locale.get_string_with_args(
+        "preview-file-size-value",
+        [
+            ("number", number.into()),
+            ("unit", locale.get_string(unit).into()),
+        ],
+    )
 }
 
 fn load_thumbnail(path: &Path, bytes: u64, dev: Dev) -> Option<Pixels> {
@@ -185,19 +222,24 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("Фото.jpg");
         image::RgbImage::new(480, 240).save(&path).unwrap();
-        let preview = load(std::slice::from_ref(&path), Dev::default(), || true);
+        let preview = load(
+            std::slice::from_ref(&path),
+            Dev::default(),
+            Locale::Russian,
+            || true,
+        );
         assert_eq!(preview.fields[0].value, "Фото.jpg");
         assert_eq!(preview.fields[1].value, "Файл JPG");
         assert_eq!(
             preview.fields[2].value,
-            format_size(fs::metadata(&path).unwrap().len())
+            format_size(fs::metadata(&path).unwrap().len(), Locale::Russian)
         );
         assert_eq!(preview.fields[3].value, directory.path().to_str().unwrap());
         let pixels = preview.thumbnail.unwrap();
         assert_eq!((pixels.width(), pixels.height()), (320, 160));
 
         fs::remove_file(&path).unwrap();
-        let missing = load(&[path], Dev::default(), || true);
+        let missing = load(&[path], Dev::default(), Locale::Russian, || true);
         assert_eq!(missing.fields[1].label, "Файл недоступен");
         assert!(missing.thumbnail.is_none());
     }
@@ -210,7 +252,12 @@ mod tests {
         let missing = directory.path().join("ушёл");
         fs::create_dir(&folder).unwrap();
         File::create(&video).unwrap().set_len(10 << 30).unwrap();
-        let preview = load(&[video.clone(), folder, missing], Dev::default(), || true);
+        let preview = load(
+            &[video.clone(), folder, missing],
+            Dev::default(),
+            Locale::Russian,
+            || true,
+        );
         assert_eq!(preview.fields[0].label, "Группа файлов (3)");
         assert_eq!(preview.fields[0].icon, FilePreviewIcon::None);
         assert_eq!(preview.fields[1].label, "видео.mkv");
@@ -219,9 +266,11 @@ mod tests {
         assert_eq!(preview.fields[2].icon, FilePreviewIcon::Folder);
         assert!(preview.fields[2].value.is_empty());
         assert_eq!(preview.fields[3].value, "Файл недоступен");
-        let preview = load(&[video], Dev::default(), || true);
+        let preview = load(&[video], Dev::default(), Locale::Russian, || true);
         assert_eq!(preview.fields[2].value, "10 ГиБ");
         assert!(preview.thumbnail.is_none());
+        assert_eq!(format_size(1536, Locale::Russian), "1,5 КиБ");
+        assert_eq!(format_size(1536, Locale::English), "1.5 KiB");
     }
 
     #[test]
@@ -239,7 +288,7 @@ mod tests {
             File::create(&path).unwrap();
             path
         });
-        let preview = load(&paths, Dev::default(), || true);
+        let preview = load(&paths, Dev::default(), Locale::Russian, || true);
         for (row, (name, icon)) in preview.fields[1..].iter().zip(samples) {
             assert_eq!(row.label, name);
             assert_eq!(row.icon, icon);

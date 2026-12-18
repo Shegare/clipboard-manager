@@ -8,6 +8,7 @@ mod clipboard;
 mod config;
 mod history;
 mod ipc;
+mod locale;
 mod storage;
 mod tray;
 mod ui;

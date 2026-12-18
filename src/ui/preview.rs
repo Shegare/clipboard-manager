@@ -11,6 +11,7 @@ use slint::{Image, SharedString, VecModel};
 
 use crate::config::Dev;
 use crate::history::{Content, Entry};
+use crate::locale::Locale;
 
 use super::{ClipboardWindow, files, pictures};
 
@@ -36,10 +37,15 @@ pub(super) struct Preview {
     generation: Arc<AtomicU64>,
     requests: Sender<Request>,
     block_bytes: usize,
+    locale: Locale,
 }
 
 impl Preview {
-    pub(super) fn start(dev: Dev, notify: impl Fn(Ready) + Send + 'static) -> io::Result<Self> {
+    pub(super) fn start(
+        dev: Dev,
+        locale: Locale,
+        notify: impl Fn(Ready) + Send + 'static,
+    ) -> io::Result<Self> {
         let (requests, receiver) = mpsc::channel::<Request>();
         let generation = Arc::new(AtomicU64::new(0));
         let current = generation.clone();
@@ -60,9 +66,11 @@ impl Preview {
                                 .collect(),
                         ),
                         Content::Image(path) => load_image(path, dev),
-                        Content::Files(paths) => Rendered::Files(files::load(&paths, dev, || {
-                            request.generation == current.load(Ordering::Relaxed)
-                        })),
+                        Content::Files(paths) => {
+                            Rendered::Files(files::load(&paths, dev, locale, || {
+                                request.generation == current.load(Ordering::Relaxed)
+                            }))
+                        }
                     };
                     if request.generation == current.load(Ordering::Relaxed) {
                         notify(Ready {
@@ -77,6 +85,7 @@ impl Preview {
             generation,
             requests,
             block_bytes: dev.preview_block_bytes,
+            locale,
         })
     }
 
@@ -109,7 +118,7 @@ impl Preview {
             return;
         }
 
-        window.set_preview_status("Загрузка…".into());
+        window.set_preview_status(self.locale.get_string("preview-loading").into());
         if self
             .requests
             .send(Request {
@@ -119,7 +128,7 @@ impl Preview {
             .is_err()
         {
             eprintln!("clipboard-manager: Preview worker is unavailable.");
-            window.set_preview_status("Не удалось загрузить предпросмотр".into());
+            window.set_preview_status(self.locale.get_string("preview-load-failed").into());
         }
     }
 
@@ -139,9 +148,8 @@ impl Preview {
                     window.set_file_thumbnail(Image::from_rgba8(pixels));
                 }
             }
-            Rendered::ImageUnavailable => {
-                window.set_preview_status("Не удалось загрузить изображение".into())
-            }
+            Rendered::ImageUnavailable => window
+                .set_preview_status(self.locale.get_string("preview-image-load-failed").into()),
         }
     }
 }

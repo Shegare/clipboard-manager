@@ -8,11 +8,14 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::locale::Locale;
+
 const DEFAULT_TOML: &str = include_str!("../config.example.toml");
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct Config {
+    pub general: General,
     pub palette: Palette,
     pub fonts: Fonts,
     pub window: Window,
@@ -20,6 +23,12 @@ pub struct Config {
     pub history: History,
     #[serde(default)]
     pub dev: Dev,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct General {
+    pub language: Locale,
 }
 
 #[derive(Deserialize)]
@@ -428,7 +437,23 @@ mod tests {
         assert_eq!(config.fonts.mono, "JetBrains Mono");
         assert_eq!(config.window.width, 840);
         assert_eq!(config.window.height, 440);
+        assert_eq!(config.general.language, Locale::English);
         assert_eq!(millis(config.dev.read_timeout_ms), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn interface_language_can_be_overridden_without_changing_other_settings() {
+        let config = Config::parse("[General]\nlanguage = 'ru-RU'").unwrap();
+        assert_eq!(config.general.language, Locale::Russian);
+        assert_eq!(
+            config.general.language.get_string("app-title"),
+            "Менеджер буфера обмена"
+        );
+
+        let config =
+            Config::parse("[General]\nlanguage = 'unknown'\n[History]\nmax_entries = 7").unwrap();
+        assert_eq!(config.general.language, Locale::English);
+        assert_eq!(config.history.max_entries, 7);
     }
 
     #[test]

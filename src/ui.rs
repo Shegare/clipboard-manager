@@ -16,6 +16,7 @@ use crate::clipboard::{self, CopyRequest, Failure};
 use crate::config::{Config, Dev};
 use crate::history::{Content, Entry, History, Selection};
 use crate::ipc::{Command, Reply, Server};
+use crate::locale::Locale;
 use crate::{storage, tray};
 
 use self::{pictures::Thumbnails, preview::Preview};
@@ -37,7 +38,9 @@ struct PasteState {
 }
 
 pub fn run(server: Server, initial_show: bool, config: Config) -> Result<(), Box<dyn Error>> {
+    let locale = config.general.language;
     let window = ClipboardWindow::new()?;
+    apply_locale(&window, locale);
     apply_config(&window, &config);
     slint::set_xdg_app_id(paste::APP_ID)?;
     let resize_window = window.as_weak();
@@ -58,8 +61,8 @@ pub fn run(server: Server, initial_show: bool, config: Config) -> Result<(), Box
         if let Some(window) = date_window.upgrade() {
             let history = date_history.borrow();
             let today = Local::now().date_naive();
-            refresh_rows(&window, &date_rows, &history, today);
-            show_recent(&window, &history, today);
+            refresh_rows(&window, &date_rows, &history, today, locale);
+            show_recent(&window, &history, today, locale);
         }
     });
 
@@ -121,11 +124,11 @@ pub fn run(server: Server, initial_show: bool, config: Config) -> Result<(), Box
     });
     if let Err(error) = &clipboard {
         eprintln!("clipboard-manager: Failed to start clipboard monitoring: {error}");
-        window.set_error_message("Не удалось запустить наблюдение за буфером обмена".into());
+        window.set_error_message(locale.get_string("clipboard-start-failed").into());
     }
 
     let preview = Rc::new(
-        Preview::start(config.dev, move |ready| {
+        Preview::start(config.dev, locale, move |ready| {
             notify_preview(Event::PreviewReady(ready));
         })
         .map_err(|error| {
@@ -165,7 +168,9 @@ pub fn run(server: Server, initial_show: bool, config: Config) -> Result<(), Box
                     }
                 }
                 Event::History(storage::Event::PreviewVisibilitySaveFailed) => {
-                    window.set_error_message("Не удалось сохранить состояние предпросмотра".into());
+                    window.set_error_message(
+                        locale.get_string("preview-visibility-save-failed").into(),
+                    );
                 }
                 Event::History(storage::Event::Loaded(snapshot)) => {
                     window.invoke_cancel_reorder();
@@ -192,25 +197,24 @@ pub fn run(server: Server, initial_show: bool, config: Config) -> Result<(), Box
                         &event_preview,
                         &thumbnails,
                         change,
+                        locale,
                     );
                 }
                 Event::History(storage::Event::Unavailable) => {
-                    window.set_error_message("Не удалось сохранить или загрузить историю".into());
+                    window.set_error_message(locale.get_string("history-unavailable").into());
                 }
                 Event::ClipboardUnavailable(failure) => {
                     event_paste.pending_hide.set(None);
-                    let message = match failure {
-                        Failure::Connection => "Нет подключения к Wayland",
-                        Failure::MissingProtocol => {
-                            "Композитор не предоставляет ext-data-control-v1"
-                        }
-                        Failure::Monitoring => "Наблюдение за буфером обмена недоступно",
-                        Failure::MonitoringStopped => "Наблюдение за буфером обмена завершено",
-                        Failure::Transfer => "Не удалось передать данные из буфера обмена",
-                        Failure::ImageUnavailable => "Не удалось прочитать сохранённое изображение",
-                        Failure::FileUnavailable => "Файл недоступен",
+                    let key = match failure {
+                        Failure::Connection => "clipboard-no-connection",
+                        Failure::MissingProtocol => "clipboard-missing-protocol",
+                        Failure::Monitoring => "clipboard-monitoring-unavailable",
+                        Failure::MonitoringStopped => "clipboard-monitoring-stopped",
+                        Failure::Transfer => "clipboard-transfer-failed",
+                        Failure::ImageUnavailable => "clipboard-image-unavailable",
+                        Failure::FileUnavailable => "preview-file-unavailable",
                     };
-                    window.set_error_message(message.into());
+                    window.set_error_message(locale.get_string(key).into());
                 }
                 Event::Copied(id) if event_paste.pending_hide.get() == Some(id) => {
                     let paste = event_paste
@@ -318,6 +322,7 @@ pub fn run(server: Server, initial_show: bool, config: Config) -> Result<(), Box
                 window.invoke_open_delete_prompt(entry_summary(
                     entry,
                     window.get_summary_chars() as usize,
+                    locale,
                 ));
             } else {
                 recorder.delete(entry.id, false);
@@ -488,6 +493,7 @@ pub fn run(server: Server, initial_show: bool, config: Config) -> Result<(), Box
     tray::start(
         window.window().is_visible(),
         visibility_changes,
+        locale,
         move |command| {
             dispatch(command, None);
         },
@@ -499,6 +505,17 @@ pub fn run(server: Server, initial_show: bool, config: Config) -> Result<(), Box
         reply.send(result.is_ok());
     }
     result.map_err(Into::into)
+}
+
+fn apply_locale(window: &ClipboardWindow, locale: Locale) {
+    let loc = window.global::<loc>();
+    loc.on_get_string(move |key| locale.get_string(key.as_str()).into());
+    loc.on_get_string_with_args(move |key, args| {
+        let values = args
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string().into()));
+        locale.get_string_with_args(key.as_str(), values).into()
+    });
 }
 
 fn apply_config(window: &ClipboardWindow, config: &Config) {
@@ -679,12 +696,20 @@ fn hide(
 
 fn show_window_error(window: &ClipboardWindow, error: &PlatformError) {
     eprintln!("clipboard-manager: Window operation failed: {error}");
-    window.set_error_message("Не удалось изменить состояние окна".into());
+    window.set_error_message(
+        window
+            .global::<loc>()
+            .invoke_get_string("window-operation-failed".into()),
+    );
 }
 
 fn show_copy_error(window: &ClipboardWindow) {
     eprintln!("clipboard-manager: Clipboard service is unavailable for copying.");
-    window.set_error_message("Не удалось скопировать запись в буфер обмена".into());
+    window.set_error_message(
+        window
+            .global::<loc>()
+            .invoke_get_string("clipboard-copy-failed".into()),
+    );
 }
 
 fn apply_history_change(
@@ -694,6 +719,7 @@ fn apply_history_change(
     preview: &Preview,
     thumbnails: &Thumbnails,
     change: storage::Change,
+    locale: Locale,
 ) {
     let today = Local::now().date_naive();
     for id in change.pruned {
@@ -716,7 +742,7 @@ fn apply_history_change(
     {
         rows.insert(
             0,
-            row_item(entry, today, window.get_summary_chars() as usize),
+            row_item(entry, today, window.get_summary_chars() as usize, locale),
         );
         window.invoke_on_prepend();
     }
@@ -725,7 +751,7 @@ fn apply_history_change(
     {
         rows.set_row_data(
             index,
-            row_item(entry, today, window.get_summary_chars() as usize),
+            row_item(entry, today, window.get_summary_chars() as usize, locale),
         );
     }
     if let Some((id, _)) = change.copied
@@ -737,15 +763,15 @@ fn apply_history_change(
     }
     if let Some((id, pinned)) = change.pinned {
         history.set_pinned(id, pinned);
-        refresh_rows(window, rows, history, today);
+        refresh_rows(window, rows, history, today, locale);
     }
     if let Some(reorder) = change.reordered
         && history.apply_reorder(&reorder)
     {
-        refresh_rows(window, rows, history, today);
+        refresh_rows(window, rows, history, today, locale);
     }
     history.set_recent(change.recent_id);
-    show_recent(window, history, today);
+    show_recent(window, history, today, locale);
     show_selection(window, history, preview);
     if selected_deleted && history.selection().is_some() {
         window.invoke_reveal_selection();
@@ -767,12 +793,12 @@ fn show_selection(window: &ClipboardWindow, history: &History, preview: &Preview
     }
 }
 
-fn show_recent(window: &ClipboardWindow, history: &History, today: NaiveDate) {
+fn show_recent(window: &ClipboardWindow, history: &History, today: NaiveDate, locale: Locale) {
     let recent = history.recent();
     window.set_has_recent(recent.is_some());
     window.set_recent_entry(
         recent
-            .map(|entry| row_item(entry, today, window.get_summary_chars() as usize))
+            .map(|entry| row_item(entry, today, window.get_summary_chars() as usize, locale))
             .unwrap_or_default(),
     );
 }
@@ -782,21 +808,22 @@ fn refresh_rows(
     rows: &VecModel<HistoryItem>,
     history: &History,
     today: NaiveDate,
+    locale: Locale,
 ) {
     rows.set_vec(
         history
             .visible_entries()
-            .map(|entry| row_item(entry, today, window.get_summary_chars() as usize))
+            .map(|entry| row_item(entry, today, window.get_summary_chars() as usize, locale))
             .collect::<Vec<_>>(),
     );
 }
 
-fn row_item(entry: &Entry, today: NaiveDate, summary_chars: usize) -> HistoryItem {
+fn row_item(entry: &Entry, today: NaiveDate, summary_chars: usize, locale: Locale) -> HistoryItem {
     let copied_time = DateTime::from_timestamp_millis(entry.copied_at)
-        .map(|date| format_copy_time(date.with_timezone(&Local).naive_local(), today))
+        .map(|date| format_copy_time(date.with_timezone(&Local).naive_local(), today, locale))
         .unwrap_or_default();
     HistoryItem {
-        summary: entry_summary(entry, summary_chars),
+        summary: entry_summary(entry, summary_chars, locale),
         copied_time: copied_time.into(),
         pinned: entry.pinned,
         file_group: matches!(entry.content, Content::Files(_)),
@@ -807,10 +834,10 @@ fn row_item(entry: &Entry, today: NaiveDate, summary_chars: usize) -> HistoryIte
     }
 }
 
-fn entry_summary(entry: &Entry, summary_chars: usize) -> SharedString {
+fn entry_summary(entry: &Entry, summary_chars: usize, locale: Locale) -> SharedString {
     match &entry.content {
         Content::Text(text) => summarize(text, summary_chars),
-        Content::Image(_) => "Изображение".into(),
+        Content::Image(_) => locale.get_string("history-image").into(),
         Content::Files(paths) => match paths.as_ref() {
             [path] => summarize(
                 &path
@@ -819,36 +846,58 @@ fn entry_summary(entry: &Entry, summary_chars: usize) -> SharedString {
                     .to_string_lossy(),
                 summary_chars,
             ),
-            group => format!("Группа файлов ({})", group.len()).into(),
+            group => locale
+                .get_string_with_args("history-file-group", [("count", group.len().into())])
+                .into(),
         },
     }
 }
 
-fn format_copy_time(timestamp: NaiveDateTime, today: NaiveDate) -> String {
+fn format_copy_time(timestamp: NaiveDateTime, today: NaiveDate, locale: Locale) -> String {
     const MONTHS: [&str; 12] = [
-        "янв.",
-        "февр.",
-        "мар.",
-        "апр.",
-        "мая",
-        "июня",
-        "июля",
-        "авг.",
-        "сент.",
-        "окт.",
-        "нояб.",
-        "дек.",
+        "history-month-jan",
+        "history-month-feb",
+        "history-month-mar",
+        "history-month-apr",
+        "history-month-may",
+        "history-month-jun",
+        "history-month-jul",
+        "history-month-aug",
+        "history-month-sep",
+        "history-month-oct",
+        "history-month-nov",
+        "history-month-dec",
     ];
     let date = timestamp.date();
-    let time = timestamp.format("%H:%M");
+    let time = timestamp
+        .format(&locale.get_string("history-time-format"))
+        .to_string();
     if date == today {
-        time.to_string()
+        time
     } else if today.pred_opt() == Some(date) {
-        format!("Вчера, {time}")
+        locale.get_string_with_args("history-time-yesterday", [("time", time.into())])
     } else if date.year() == today.year() {
-        format!("{} {}, {time}", date.day(), MONTHS[date.month0() as usize])
+        locale.get_string_with_args(
+            "history-time-this-year",
+            [
+                ("day", date.day().into()),
+                (
+                    "month",
+                    locale.get_string(MONTHS[date.month0() as usize]).into(),
+                ),
+                ("time", time.into()),
+            ],
+        )
     } else {
-        format!("{}, {time}", date.format("%d.%m.%Y"))
+        locale.get_string_with_args(
+            "history-time-older",
+            [
+                ("day", date.format("%d").to_string().into()),
+                ("month", date.format("%m").to_string().into()),
+                ("year", date.format("%Y").to_string().into()),
+                ("time", time.into()),
+            ],
+        )
     }
 }
 
@@ -879,14 +928,42 @@ mod tests {
                 .and_hms_opt(14, 32, 0)
                 .unwrap()
         };
-        assert_eq!(format_copy_time(at(2026, 12, 17), today), "14:32");
-        assert_eq!(format_copy_time(at(2026, 12, 16), today), "Вчера, 14:32");
-        assert_eq!(format_copy_time(at(2026, 12, 12), today), "12 дек., 14:32");
-        assert_eq!(
-            format_copy_time(at(2025, 12, 12), today),
-            "12.12.2025, 14:32"
-        );
+        for (locale, expected) in [
+            (
+                Locale::Russian,
+                [
+                    "14:32",
+                    "Вчера, 14:32",
+                    "12 дек., 14:32",
+                    "12.12.2025, 14:32",
+                ],
+            ),
+            (
+                Locale::English,
+                [
+                    "2:32 PM",
+                    "Yesterday, 2:32 PM",
+                    "Dec 12, 2:32 PM",
+                    "12/12/2025, 2:32 PM",
+                ],
+            ),
+        ] {
+            for (timestamp, expected) in [
+                at(2026, 12, 17),
+                at(2026, 12, 16),
+                at(2026, 12, 12),
+                at(2025, 12, 12),
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert_eq!(format_copy_time(timestamp, today, locale), expected);
+            }
+        }
         let new_year = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
-        assert_eq!(format_copy_time(at(2026, 12, 31), new_year), "Вчера, 14:32");
+        assert_eq!(
+            format_copy_time(at(2026, 12, 31), new_year, Locale::Russian),
+            "Вчера, 14:32"
+        );
     }
 }
