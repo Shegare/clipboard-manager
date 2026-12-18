@@ -7,9 +7,9 @@ use rustix::fs::{Mode, OFlags, open};
 use slint::SharedString;
 
 use crate::clipboard::files::accessible_metadata;
-use crate::storage::MAX_PNG_BYTES;
+use crate::storage::{MAX_DECODE_BYTES, MAX_PNG_BYTES, limited_reader};
 
-use super::pictures::{MAX_DECODE_BYTES, Pixels, pixel_buffer};
+use super::pictures::{Pixels, pixel_buffer};
 use super::{FilePreviewField, FilePreviewIcon};
 
 pub(super) struct Details {
@@ -71,20 +71,25 @@ fn group_item(path: &Path) -> FilePreviewField {
 }
 
 fn single(path: &Path) -> Details {
-    let mut fields = vec![field("Имя", name(path))];
-    let mut thumbnail = None;
-    match accessible_metadata(path) {
-        Ok(metadata) => {
-            fields.push(field("Тип", file_kind(path, &metadata)));
-            if metadata.is_file() {
-                fields.push(field("Размер", format_size(metadata.len())));
-                thumbnail = load_thumbnail(path, metadata.len());
-            }
-        }
-        Err(_) => fields.push(field("Файл недоступен", "")),
-    }
+    let metadata = accessible_metadata(path).ok();
+    let kind = match &metadata {
+        Some(metadata) => field("Тип", file_kind(path, metadata)),
+        None => field("Файл недоступен", ""),
+    };
+    let file_size = metadata
+        .filter(Metadata::is_file)
+        .map(|metadata| metadata.len());
     let parent = path.parent().unwrap_or(path);
-    fields.push(field("Расположение", parent.to_string_lossy().as_ref()));
+    let fields = [
+        Some(field("Имя", name(path))),
+        Some(kind),
+        file_size.map(|size| field("Размер", format_size(size))),
+        Some(field("Расположение", parent.to_string_lossy().as_ref())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let thumbnail = file_size.and_then(|size| load_thumbnail(path, size));
     Details { fields, thumbnail }
 }
 
@@ -147,13 +152,10 @@ fn load_thumbnail(path: &Path, bytes: u64) -> Option<Pixels> {
     if !metadata.is_file() || metadata.len() > MAX_PNG_BYTES as u64 {
         return None;
     }
-    let mut reader = ImageReader::new(BufReader::new(file))
+    let reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    let decoder = reader.into_decoder().ok()?;
+    let decoder = limited_reader(reader).into_decoder().ok()?;
     if decoder.total_bytes() > MAX_DECODE_BYTES {
         return None;
     }

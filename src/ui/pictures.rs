@@ -11,22 +11,17 @@ use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, RgbaImage,
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 use crate::history::{Content, Entry, History};
-use crate::storage::read_png;
+use crate::storage::{limited_reader, read_png};
 
 use super::{ClipboardWindow, HistoryThumbnail, ThumbnailStrip};
 
 const THUMBNAIL_SIZE: u32 = 64;
 const THUMBNAIL_CAPACITY: usize = 64;
-pub(super) const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
-
 pub(super) type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
 pub(super) fn load_png(path: &Path) -> Result<DynamicImage, Box<dyn Error>> {
-    let mut reader = ImageReader::with_format(Cursor::new(read_png(path)?), ImageFormat::Png);
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    Ok(reader.decode()?)
+    let reader = ImageReader::with_format(Cursor::new(read_png(path)?), ImageFormat::Png);
+    Ok(limited_reader(reader).decode()?)
 }
 
 pub(super) fn pixel_buffer(image: RgbaImage) -> Pixels {
@@ -106,38 +101,30 @@ impl Thumbnails {
         }
         let first = window.get_first_thumbnail_row().max(0);
         let end = window.get_end_thumbnail_row();
-        let mut next = None;
-        let recent = history
-            .recent()
-            .map(|entry| self.for_entry(entry, &mut next));
+        let recent = history.recent().map(|entry| self.for_entry(entry));
         let items = (first..end)
             .map_while(|index| history.visible_entry(index as usize))
-            .map(|entry| self.for_entry(entry, &mut next))
+            .map(|entry| self.for_entry(entry))
             .collect::<Vec<_>>();
         window.set_recent_thumbnail(recent.unwrap_or_default());
         window.set_thumbnail_strip(ThumbnailStrip {
             first,
             items: Rc::new(VecModel::from(items)).into(),
         });
-
-        // Request one image at a time so scrolling never queues up obsolete rows.
-        if !self.loading.get()
-            && let Some(request) = next
-        {
-            self.loading.set(self.requests.send(request).is_ok());
-        }
     }
 
-    fn for_entry(&self, entry: &Entry, next: &mut Option<ThumbnailRequest>) -> HistoryThumbnail {
+    fn for_entry(&self, entry: &Entry) -> HistoryThumbnail {
         let Content::Image(path) = &entry.content else {
             return HistoryThumbnail::default();
         };
         let cached = self.cache.borrow_mut().get(entry.id);
-        if cached.is_none() && next.is_none() && !self.loading.get() {
-            *next = Some(ThumbnailRequest {
+        // Request one image at a time so scrolling never queues up obsolete rows.
+        if cached.is_none() && !self.loading.get() {
+            let request = ThumbnailRequest {
                 id: entry.id,
                 path: path.clone(),
-            });
+            };
+            self.loading.set(self.requests.send(request).is_ok());
         }
         HistoryThumbnail {
             key: entry.id.to_string().into(),
@@ -149,6 +136,27 @@ impl Thumbnails {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_thumbnail_request_leaves_loading_clear() {
+        let (requests, receiver) = mpsc::channel();
+        let thumbnails = Thumbnails {
+            cache: RefCell::default(),
+            loading: Cell::new(false),
+            requests,
+        };
+        drop(receiver);
+        let entry = Entry {
+            id: 1,
+            content: Content::Image("image.png".into()),
+            copied_at: 0,
+            pinned: false,
+        };
+
+        thumbnails.for_entry(&entry);
+
+        assert!(!thumbnails.loading.get());
+    }
 
     #[test]
     fn thumbnail_is_bounded_and_cropped_from_the_center() {

@@ -1,3 +1,4 @@
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
@@ -44,10 +45,12 @@ fn focused_window(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     stream.write_all(b"\"FocusedWindow\"\n")?;
-    let mut reply = String::new();
-    BufReader::new(stream)
+    let reply = BufReader::new(stream)
         .take(1024 * 1024)
-        .read_line(&mut reply)?;
+        .lines()
+        .next()
+        .transpose()?
+        .unwrap_or_default();
     match serde_json::from_str::<Result<NiriResponse, String>>(&reply)? {
         Ok(NiriResponse::FocusedWindow(window)) => Ok((peer, window)),
         Err(_) => Err(io::Error::other("niri rejected the focused window request")),
@@ -196,11 +199,12 @@ impl Keyboard {
         };
         let ctrl = modifier(xkb::MOD_NAME_CTRL)?;
         let shift = modifier(xkb::MOD_NAME_SHIFT)?;
-        let mut bytes = map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1).into_bytes();
-        bytes.push(0);
+        let keymap_text = CString::new(map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1))
+            .map_err(io::Error::other)?;
+        let bytes = keymap_text.as_bytes_with_nul();
         let keymap_len = u32::try_from(bytes.len()).map_err(io::Error::other)?;
         let mut keymap = File::from(memfd_create("clipboard-paste-keymap", MemfdFlags::CLOEXEC)?);
-        keymap.write_all(&bytes)?;
+        keymap.write_all(bytes)?;
         Ok(Self {
             connection: connection.clone(),
             manager,

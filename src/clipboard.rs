@@ -646,27 +646,24 @@ mod tests {
     #[test]
     fn prefers_utf8_and_ignores_unsupported_and_own_offers() {
         let own = "application/x-test-owner";
-        let mut mimes = vec!["text/html".into()];
-        assert_eq!(choose_mime(&mimes, own), None);
-        mimes.extend(["text/plain".into(), "text/plain;charset=UTF-8".into()]);
-        assert_eq!(
-            choose_mime(&mimes, own).map(String::as_str),
-            Some("text/plain;charset=UTF-8")
-        );
-        mimes.push(PNG_MIME.into());
-        assert_eq!(choose_mime(&mimes, own).map(String::as_str), Some(PNG_MIME));
-        mimes.push(files::URI_LIST.into());
-        assert_eq!(
-            choose_mime(&mimes, own).map(String::as_str),
-            Some(files::URI_LIST)
-        );
-        mimes.push(files::GNOME_FILES.into());
-        assert_eq!(
-            choose_mime(&mimes, own).map(String::as_str),
-            Some(files::GNOME_FILES)
-        );
-        mimes.push(own.into());
-        assert_eq!(choose_mime(&mimes, own), None);
+        let cases = [
+            ("text/html", None),
+            ("text/plain", Some("text/plain")),
+            ("text/plain;charset=UTF-8", Some("text/plain;charset=UTF-8")),
+            (PNG_MIME, Some(PNG_MIME)),
+            (files::URI_LIST, Some(files::URI_LIST)),
+            (files::GNOME_FILES, Some(files::GNOME_FILES)),
+            (own, None),
+        ];
+        let mimes = cases.map(|(mime, _)| mime.to_owned());
+        for (index, (_, expected)) in cases.into_iter().enumerate() {
+            let offer = &mimes[..=index];
+            assert_eq!(
+                choose_mime(offer, own).map(String::as_str),
+                expected,
+                "{offer:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -60,13 +60,10 @@ impl Endpoint {
             Err(error) => return Err(error),
         }
 
-        let mut hasher = DefaultHasher::new();
-        display
-            .canonicalize()
-            .as_deref()
-            .unwrap_or(display)
-            .hash(&mut hasher);
-        let name = format!("{:016x}", hasher.finish());
+        let canonical_display = display.canonicalize();
+        let display = canonical_display.as_deref().unwrap_or(display);
+        let hash = BuildHasherDefault::<DefaultHasher>::new().hash_one(display);
+        let name = format!("{hash:016x}");
         Ok(Self {
             socket: directory.join(format!("{name}.sock")),
             lock: directory.join(format!("{name}.lock")),
@@ -141,9 +138,7 @@ impl Endpoint {
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         stream.write_all(&[command as u8])?;
-        let mut reply = [0];
-        stream.read_exact(&mut reply)?;
-        if reply == [1] {
+        if read_byte(&stream)? == 1 {
             Ok(())
         } else {
             Err(io::Error::other(format!(
@@ -166,6 +161,12 @@ impl Endpoint {
             _lock: lock,
         })
     }
+}
+
+fn read_byte(mut stream: &UnixStream) -> io::Result<u8> {
+    let mut byte = [0];
+    stream.read_exact(&mut byte)?;
+    Ok(byte[0])
 }
 
 fn wait_until_ready<T>(mut check: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
@@ -200,7 +201,7 @@ impl Server {
             .name("clipboard-ipc".into())
             .spawn(move || {
                 for stream in listener.incoming() {
-                    let mut stream = match stream {
+                    let stream = match stream {
                         Ok(stream) => stream,
                         Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                         Err(error) => {
@@ -208,10 +209,9 @@ impl Server {
                             break;
                         }
                     };
-                    let mut byte = [0];
                     if stream.set_read_timeout(Some(IO_TIMEOUT)).is_ok()
-                        && stream.read_exact(&mut byte).is_ok()
-                        && let Some(command) = Command::decode(byte[0])
+                        && let Ok(byte) = read_byte(&stream)
+                        && let Some(command) = Command::decode(byte)
                     {
                         dispatch(command, Reply(stream));
                     }
@@ -267,18 +267,21 @@ mod tests {
 
         let server = endpoint.listen(lock).unwrap();
         let client = thread::spawn(move || second.route(Command::Show).unwrap());
-        let (mut stream, _) = server.listener.accept().unwrap();
-        let mut byte = [0];
-        stream.read_exact(&mut byte).unwrap();
-        assert_eq!(Command::decode(byte[0]), Some(Command::Show));
+        let (stream, _) = server.listener.accept().unwrap();
+        assert_eq!(
+            Command::decode(read_byte(&stream).unwrap()),
+            Some(Command::Show)
+        );
         Reply(stream).send(true);
         assert!(client.join().unwrap().is_none());
 
         let second = Endpoint::new(&runtime, &display).unwrap();
         let client = thread::spawn(move || second.route(Command::Toggle).unwrap_err());
-        let (mut stream, _) = server.listener.accept().unwrap();
-        stream.read_exact(&mut byte).unwrap();
-        assert_eq!(Command::decode(byte[0]), Some(Command::Toggle));
+        let (stream, _) = server.listener.accept().unwrap();
+        assert_eq!(
+            Command::decode(read_byte(&stream).unwrap()),
+            Some(Command::Toggle)
+        );
         drop(stream);
         assert!(
             client

@@ -4,13 +4,24 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use image::codecs::png::PngDecoder;
-use image::{DynamicImage, ImageDecoder};
+use image::{DynamicImage, ImageDecoder, ImageReader};
 
 use super::StorageResult;
 
 pub const MAX_PNG_BYTES: usize = 100 * 1024 * 1024;
+pub const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-const MAX_PIXEL_BYTES: u64 = 256 * 1024 * 1024;
+
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits
+}
+
+pub fn limited_reader<R: io::BufRead + io::Seek>(mut reader: ImageReader<R>) -> ImageReader<R> {
+    reader.limits(decode_limits());
+    reader
+}
 
 pub fn read_png(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -24,11 +35,9 @@ pub fn read_png(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn pixels(input: impl io::BufRead + io::Seek) -> StorageResult<DynamicImage> {
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_PIXEL_BYTES);
-    let decoder = PngDecoder::with_limits(input, limits)?;
+    let decoder = PngDecoder::with_limits(input, decode_limits())?;
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_PIXEL_BYTES / 8 {
+    if u64::from(width) * u64::from(height) > MAX_DECODE_BYTES / 8 {
         return Err(io::Error::other("PNG requires too much decoded memory").into());
     }
     // Compare RGBA samples across encoding choices without discarding 16-bit precision.

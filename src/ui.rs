@@ -174,55 +174,14 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     {
                         window.invoke_cancel_reorder();
                     }
-                    let mut history = event_history.borrow_mut();
-                    let today = Local::now().date_naive();
-                    for id in change.pruned {
-                        if let Some(index) = history.remove(id) {
-                            rows.remove(index);
-                        }
-                    }
-                    let mut selected_deleted = false;
-                    if let Some(id) = change.deleted {
-                        selected_deleted =
-                            history.selection().is_some_and(|(_, entry)| entry.id == id);
-                        if let Some(index) = history.delete(id) {
-                            rows.remove(index);
-                        }
-                    }
-                    if let Some(entry) = change.added
-                        && let Some(entry) = history.prepend(entry)
-                    {
-                        rows.insert(0, row_item(entry, today));
-                        window.invoke_on_prepend();
-                    }
-                    if let Some((id, time)) = change.copied
-                        && let Some((index, entry)) = history.update_copy_time(id, time)
-                    {
-                        rows.set_row_data(index, row_item(entry, today));
-                    }
-                    if let Some((id, _)) = change.copied
-                        && history.selection().is_some_and(|(_, entry)| {
-                            entry.id == id && matches!(entry.content, Content::Files(_))
-                        })
-                    {
-                        event_preview.refresh_selection();
-                    }
-                    if let Some((id, pinned)) = change.pinned {
-                        history.set_pinned(id, pinned);
-                        refresh_rows(&rows, &history, today);
-                    }
-                    if let Some(reorder) = change.reordered
-                        && history.apply_reorder(&reorder)
-                    {
-                        refresh_rows(&rows, &history, today);
-                    }
-                    history.set_recent(change.recent_id);
-                    show_recent(&window, &history, today);
-                    show_selection(&window, &history, &event_preview);
-                    if selected_deleted && history.selection().is_some() {
-                        window.invoke_reveal_selection();
-                    }
-                    thumbnails.refresh(&window, &history);
+                    apply_history_change(
+                        &window,
+                        &mut event_history.borrow_mut(),
+                        &rows,
+                        &event_preview,
+                        &thumbnails,
+                        change,
+                    );
                 }
                 Event::History(storage::Event::Unavailable) => {
                     window.set_error_message("Не удалось сохранить или загрузить историю".into());
@@ -441,9 +400,8 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         if index == window.get_selected_index() {
             window.invoke_copy_selection(true);
         } else if let Ok(index) = usize::try_from(index) {
-            let mut history = activate_history.borrow_mut();
-            history.select(index);
-            show_selection(&window, &history, &activate_preview);
+            activate_history.borrow_mut().select(index);
+            show_selection(&window, &activate_history.borrow(), &activate_preview);
         }
     });
 
@@ -452,8 +410,10 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let navigation_preview = preview.clone();
     window.on_navigate(move |direction| {
         if let Some(window) = navigation_window.upgrade() {
-            let mut history = navigation_history.borrow_mut();
-            history.move_selection(direction as isize);
+            navigation_history
+                .borrow_mut()
+                .move_selection(direction as isize);
+            let history = navigation_history.borrow();
             show_selection(&window, &history, &navigation_preview);
             if matches!(history.selection(), Some((Selection::Row(_), _))) {
                 window.invoke_reveal_selection();
@@ -616,6 +576,66 @@ fn show_window_error(window: &ClipboardWindow, error: &PlatformError) {
 fn show_copy_error(window: &ClipboardWindow) {
     eprintln!("clipboard-manager: Clipboard service is unavailable for copying.");
     window.set_error_message("Не удалось скопировать запись в буфер обмена".into());
+}
+
+fn apply_history_change(
+    window: &ClipboardWindow,
+    history: &mut History,
+    rows: &VecModel<HistoryItem>,
+    preview: &Preview,
+    thumbnails: &Thumbnails,
+    change: storage::Change,
+) {
+    let today = Local::now().date_naive();
+    for id in change.pruned {
+        if let Some(index) = history.remove(id) {
+            rows.remove(index);
+        }
+    }
+    let selected_deleted = match change.deleted {
+        Some(id) => {
+            let was_selected = history.selection().is_some_and(|(_, entry)| entry.id == id);
+            if let Some(index) = history.delete(id) {
+                rows.remove(index);
+            }
+            was_selected
+        }
+        None => false,
+    };
+    if let Some(entry) = change.added
+        && let Some(entry) = history.prepend(entry)
+    {
+        rows.insert(0, row_item(entry, today));
+        window.invoke_on_prepend();
+    }
+    if let Some((id, time)) = change.copied
+        && let Some((index, entry)) = history.update_copy_time(id, time)
+    {
+        rows.set_row_data(index, row_item(entry, today));
+    }
+    if let Some((id, _)) = change.copied
+        && history
+            .selection()
+            .is_some_and(|(_, entry)| entry.id == id && matches!(entry.content, Content::Files(_)))
+    {
+        preview.refresh_selection();
+    }
+    if let Some((id, pinned)) = change.pinned {
+        history.set_pinned(id, pinned);
+        refresh_rows(rows, history, today);
+    }
+    if let Some(reorder) = change.reordered
+        && history.apply_reorder(&reorder)
+    {
+        refresh_rows(rows, history, today);
+    }
+    history.set_recent(change.recent_id);
+    show_recent(window, history, today);
+    show_selection(window, history, preview);
+    if selected_deleted && history.selection().is_some() {
+        window.invoke_reveal_selection();
+    }
+    thumbnails.refresh(window, history);
 }
 
 fn show_selection(window: &ClipboardWindow, history: &History, preview: &Preview) {

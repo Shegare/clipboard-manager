@@ -32,15 +32,14 @@ impl Reorder {
     // If an affected entry disappeared or moved relative to the others, the move is stale.
     pub fn slots<T>(&self, rows: impl IntoIterator<Item = (i64, T)>) -> Option<Vec<T>> {
         let members: HashSet<_> = self.ids.iter().copied().collect();
-        let mut rows = rows.into_iter().filter(|(id, _)| members.contains(id));
-        self.ids
+        let rows = rows.into_iter().filter(|(id, _)| members.contains(id));
+        let slots = self
+            .ids
             .iter()
-            .map(|&expected| {
-                rows.next()
-                    .filter(|(id, _)| *id == expected)
-                    .map(|(_, slot)| slot)
-            })
-            .collect()
+            .zip(rows)
+            .map(|(&expected, (id, slot))| (id == expected).then_some(slot))
+            .collect::<Option<Vec<_>>>()?;
+        (slots.len() == self.ids.len()).then_some(slots)
     }
 
     pub fn rotate<T>(&self, slots: &mut [T]) {
@@ -330,125 +329,140 @@ mod tests {
 
     #[test]
     fn insertion_and_eviction_keep_selection_on_the_same_entry() {
-        let mut history = History::default();
-        history.prepend(entry(1, "A"));
-        history.prepend(entry(2, "B"));
-        history.select(1);
-        history.prepend(entry(3, "C"));
-        assert_eq!(selection(&history), Some((Selection::Row(2), 1)));
-        assert_eq!(history.remove(2), Some(1));
-        assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
-        assert_eq!(history.remove(1), Some(1));
-        assert!(history.selection().is_none());
+        with_history(Vec::new(), None, |history| {
+            history.prepend(entry(1, "A"));
+            history.prepend(entry(2, "B"));
+            history.select(1);
+            history.prepend(entry(3, "C"));
+            assert_eq!(selection(history), Some((Selection::Row(2), 1)));
+            assert_eq!(history.remove(2), Some(1));
+            assert_eq!(selection(history), Some((Selection::Row(1), 1)));
+            assert_eq!(history.remove(1), Some(1));
+            assert!(history.selection().is_none());
+        });
     }
 
     #[test]
     fn deleting_selected_row_prefers_the_next_row_then_the_previous() {
-        let mut history = History::default();
-        history.replace(vec![entry(3, "C"), entry(2, "B"), entry(1, "A")], Some(3));
-        history.select(1);
+        with_history(
+            vec![entry(3, "C"), entry(2, "B"), entry(1, "A")],
+            Some(3),
+            |history| {
+                history.select(1);
 
-        assert_eq!(history.delete(2), Some(1));
-        assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
-        assert_eq!(history.delete(1), Some(1));
-        assert_eq!(selection(&history), Some((Selection::Row(0), 3)));
-        assert_eq!(history.delete(3), Some(0));
-        assert!(history.selection().is_none());
-        assert!(history.recent().is_none());
+                assert_eq!(history.delete(2), Some(1));
+                assert_eq!(selection(history), Some((Selection::Row(1), 1)));
+                assert_eq!(history.delete(1), Some(1));
+                assert_eq!(selection(history), Some((Selection::Row(0), 3)));
+                assert_eq!(history.delete(3), Some(0));
+                assert!(history.selection().is_none());
+                assert!(history.recent().is_none());
+            },
+        );
     }
 
     #[test]
     fn deleting_recent_moves_to_the_first_remaining_history_row() {
-        let mut history = History::default();
-        history.replace(vec![entry(3, "C"), entry(2, "B"), entry(1, "A")], Some(1));
-        history.select_recent();
+        with_history(
+            vec![entry(3, "C"), entry(2, "B"), entry(1, "A")],
+            Some(1),
+            |history| {
+                history.select_recent();
 
-        assert_eq!(history.delete(1), Some(2));
-        assert_eq!(selection(&history), Some((Selection::Row(0), 3)));
-        assert!(history.recent().is_none());
+                assert_eq!(history.delete(1), Some(2));
+                assert_eq!(selection(history), Some((Selection::Row(0), 3)));
+                assert!(history.recent().is_none());
+            },
+        );
     }
 
     #[test]
     fn deleting_a_row_after_selection_changed_keeps_the_new_selection() {
-        let mut history = History::default();
-        history.replace(vec![entry(3, "C"), entry(2, "B"), entry(1, "A")], None);
-        history.select(2);
+        with_history(
+            vec![entry(3, "C"), entry(2, "B"), entry(1, "A")],
+            None,
+            |history| {
+                history.select(2);
 
-        assert_eq!(history.delete(3), Some(0));
-        assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
+                assert_eq!(history.delete(3), Some(0));
+                assert_eq!(selection(history), Some((Selection::Row(1), 1)));
+            },
+        );
     }
 
     #[test]
     fn navigation_handles_empty_history_and_list_boundaries() {
-        let mut history = History::default();
-        history.move_selection(1);
-        assert!(history.selection().is_none());
-        history.prepend(entry(1, "A"));
-        history.prepend(entry(2, "B"));
-        history.move_selection(-1);
-        assert!(history.selection().is_none());
-        history.move_selection(1);
-        history.move_selection(-1);
-        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
-        history.move_selection(1);
-        history.move_selection(1);
-        assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
+        with_history(Vec::new(), None, |history| {
+            history.move_selection(1);
+            assert!(history.selection().is_none());
+            history.prepend(entry(1, "A"));
+            history.prepend(entry(2, "B"));
+            history.move_selection(-1);
+            assert!(history.selection().is_none());
+            history.move_selection(1);
+            history.move_selection(-1);
+            assert_eq!(selection(history), Some((Selection::Row(0), 2)));
+            history.move_selection(1);
+            history.move_selection(1);
+            assert_eq!(selection(history), Some((Selection::Row(1), 1)));
+        });
     }
 
     #[test]
     fn reopening_clears_selection_and_keeps_history() {
-        let mut history = History::default();
-        history.replace(vec![entry(2, "B"), entry(1, "A")], Some(1));
-        history.select(1);
-        history.clear_selection();
+        with_history(vec![entry(2, "B"), entry(1, "A")], Some(1), |history| {
+            history.select(1);
+            history.clear_selection();
 
-        assert!(history.selection().is_none());
-        history.move_selection(1);
-        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
-        assert_eq!(history.recent().unwrap().id, 1);
-        assert_eq!(history.entries.len(), 2);
+            assert!(history.selection().is_none());
+            history.move_selection(1);
+            assert_eq!(selection(history), Some((Selection::Row(0), 2)));
+            assert_eq!(history.recent().unwrap().id, 1);
+            assert_eq!(history.entries.len(), 2);
+        });
     }
 
     #[test]
     fn recent_has_its_own_focus_and_changing_it_preserves_the_previewed_entry() {
-        let mut history = History::default();
-        history.replace(vec![entry(2, "B"), entry(1, "A")], Some(1));
-        history.move_selection(-1);
-        assert_eq!(selection(&history), Some((Selection::Recent, 1)));
-        history.move_selection(1);
-        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
-        history.move_selection(-1);
-        history.set_recent(Some(2));
-        assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
-        history.remove(2);
-        assert!(history.recent().is_none());
-        assert_eq!(selection(&history), Some((Selection::Row(0), 1)));
+        with_history(vec![entry(2, "B"), entry(1, "A")], Some(1), |history| {
+            history.move_selection(-1);
+            assert_eq!(selection(history), Some((Selection::Recent, 1)));
+            history.move_selection(1);
+            assert_eq!(selection(history), Some((Selection::Row(0), 2)));
+            history.move_selection(-1);
+            history.set_recent(Some(2));
+            assert_eq!(selection(history), Some((Selection::Row(1), 1)));
+            history.remove(2);
+            assert!(history.recent().is_none());
+            assert_eq!(selection(history), Some((Selection::Row(0), 1)));
+        });
     }
 
     #[test]
     fn filtering_finds_cyrillic_in_full_text_and_restores_order() {
-        let mut history = History::default();
         let long = format!("{}\nПрИвЕт из конца записи", "строка ".repeat(120));
-        history.replace(
+        with_history(
             vec![
                 entry(3, &long),
                 entry(2, "Без совпадений"),
                 entry(1, "ПРИВЕТ!"),
             ],
             None,
-        );
-        history.select(2);
+            |history| {
+                history.select(2);
 
-        assert!(history.filter("  привет ", false));
-        assert_eq!(visible_ids(&history), [3, 1]);
-        assert_eq!(selection(&history), Some((Selection::Row(1), 1)));
-        assert!(!history.filter("ПРИВЕТ", false));
-        assert!(history.filter("из конца", false));
-        assert_eq!(visible_ids(&history), [3]);
-        assert!(history.selection().is_none());
-        assert!(history.filter("", false));
-        assert_eq!(visible_ids(&history), [3, 2, 1]);
-        assert!(history.selection().is_none());
+                assert!(history.filter("  привет ", false));
+                assert_eq!(visible_ids(history), [3, 1]);
+                assert_eq!(selection(history), Some((Selection::Row(1), 1)));
+                assert!(!history.filter("ПРИВЕТ", false));
+                assert!(history.filter("из конца", false));
+                assert_eq!(visible_ids(history), [3]);
+                assert!(history.selection().is_none());
+                assert!(history.filter("", false));
+                assert_eq!(visible_ids(history), [3, 2, 1]);
+                assert!(history.selection().is_none());
+            },
+        );
     }
 
     #[test]
@@ -465,26 +479,26 @@ mod tests {
             copied_at: 20,
             pinned: true,
         };
-        let mut history = History::default();
-        history.replace(
+        with_history(
             vec![entry(3, "новый кадр"), files, entry(1, "другое")],
             Some(2),
+            |history| {
+                history.select(1);
+                assert!(history.filter("НОВЫЙ КАДР", false));
+                assert_eq!(visible_ids(history), [3, 2]);
+                assert!(history.filter("новый кадр", true));
+                assert_eq!(visible_ids(history), [2]);
+                assert!(history.filter("скриншоты/новый", true));
+                assert_eq!(selection(history), Some((Selection::Row(0), 2)));
+                assert!(history.filter("нет такого", false));
+                assert!(history.selection().is_none());
+            },
         );
-        history.select(1);
-        assert!(history.filter("НОВЫЙ КАДР", false));
-        assert_eq!(visible_ids(&history), [3, 2]);
-        assert!(history.filter("новый кадр", true));
-        assert_eq!(visible_ids(&history), [2]);
-        assert!(history.filter("скриншоты/новый", true));
-        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
-        assert!(history.filter("нет такого", false));
-        assert!(history.selection().is_none());
     }
 
     #[test]
     fn filtered_changes_use_visible_positions_and_keep_selected_entry() {
-        let mut history = History::default();
-        history.replace(
+        with_history(
             vec![
                 entry(4, "A new"),
                 entry(3, "B"),
@@ -492,58 +506,63 @@ mod tests {
                 entry(1, "A oldest"),
             ],
             Some(3),
+            |history| {
+                history.filter("a", false);
+                history.select(1);
+                assert_eq!(selection(history), Some((Selection::Row(1), 2)));
+
+                assert!(history.prepend(entry(5, "C")).is_none());
+                assert!(history.prepend(entry(6, "A first")).is_some());
+                assert_eq!(visible_ids(history), [6, 4, 2, 1]);
+                assert_eq!(selection(history), Some((Selection::Row(2), 2)));
+                assert!(history.update_copy_time(5, 50).is_none());
+                assert_eq!(history.update_copy_time(2, 50).unwrap().0, 2);
+
+                assert_eq!(history.delete(2), Some(2));
+                assert_eq!(selection(history), Some((Selection::Row(2), 1)));
+                assert!(history.remove(5).is_none());
+                assert_eq!(history.delete(1), Some(2));
+                assert_eq!(selection(history), Some((Selection::Row(1), 4)));
+                history.filter("", false);
+                assert_eq!(visible_ids(history), [6, 4, 3]);
+            },
         );
-        history.filter("a", false);
-        history.select(1);
-        assert_eq!(selection(&history), Some((Selection::Row(1), 2)));
-
-        assert!(history.prepend(entry(5, "C")).is_none());
-        assert!(history.prepend(entry(6, "A first")).is_some());
-        assert_eq!(visible_ids(&history), [6, 4, 2, 1]);
-        assert_eq!(selection(&history), Some((Selection::Row(2), 2)));
-        assert!(history.update_copy_time(5, 50).is_none());
-        assert_eq!(history.update_copy_time(2, 50).unwrap().0, 2);
-
-        assert_eq!(history.delete(2), Some(2));
-        assert_eq!(selection(&history), Some((Selection::Row(2), 1)));
-        assert!(history.remove(5).is_none());
-        assert_eq!(history.delete(1), Some(2));
-        assert_eq!(selection(&history), Some((Selection::Row(1), 4)));
-        history.filter("", false);
-        assert_eq!(visible_ids(&history), [6, 4, 3]);
     }
 
     #[test]
     fn filtered_snapshot_conserves_selection_and_recent_stays_independent() {
-        let mut history = History::default();
-        history.replace(vec![entry(2, "hello"), entry(1, "recent")], Some(1));
-        history.filter("hello", false);
-        history.move_selection(-1);
-        assert_eq!(selection(&history), Some((Selection::Recent, 1)));
-        history.move_selection(1);
-        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
-
-        history.replace(
-            vec![
-                entry(3, "another hello"),
-                entry(2, "hello"),
-                entry(1, "recent"),
-            ],
+        with_history(
+            vec![entry(2, "hello"), entry(1, "recent")],
             Some(1),
+            |history| {
+                history.filter("hello", false);
+                history.move_selection(-1);
+                assert_eq!(selection(history), Some((Selection::Recent, 1)));
+                history.move_selection(1);
+                assert_eq!(selection(history), Some((Selection::Row(0), 2)));
+
+                history.replace(
+                    vec![
+                        entry(3, "another hello"),
+                        entry(2, "hello"),
+                        entry(1, "recent"),
+                    ],
+                    Some(1),
+                );
+                assert_eq!(selection(history), Some((Selection::Row(1), 2)));
+                history.move_selection(-1);
+                history.move_selection(-1);
+                assert_eq!(selection(history), Some((Selection::Recent, 1)));
+                assert!(history.delete(1).is_none());
+                assert!(history.recent().is_none());
+                assert_eq!(selection(history), Some((Selection::Row(0), 3)));
+            },
         );
-        assert_eq!(selection(&history), Some((Selection::Row(1), 2)));
-        history.move_selection(-1);
-        history.move_selection(-1);
-        assert_eq!(selection(&history), Some((Selection::Recent, 1)));
-        assert!(history.delete(1).is_none());
-        assert!(history.recent().is_none());
-        assert_eq!(selection(&history), Some((Selection::Row(0), 3)));
     }
 
     #[test]
     fn pinned_filter_preserves_query_order_and_selection_of_visible_rows() {
-        let mut history = History::default();
-        history.replace(
+        with_history(
             vec![
                 entry(5, "Новый Привет"),
                 entry(4, "Привет"),
@@ -552,33 +571,34 @@ mod tests {
                 entry(1, "Привет"),
             ],
             Some(5),
+            |history| {
+                for id in [4, 3, 2] {
+                    history.set_pinned(id, true);
+                }
+                history.filter("привет", false);
+                history.select(2);
+                assert!(history.filter("привет", true));
+                assert_eq!(visible_ids(history), [4, 2]);
+                assert_eq!(selection(history), Some((Selection::Row(1), 2)));
+                assert_eq!(history.recent().unwrap().id, 5);
+                assert!(history.prepend(entry(6, "Привет снова")).is_none());
+                history.set_pinned(1, true);
+                assert_eq!(visible_ids(history), [4, 2, 1]);
+                history.set_pinned(2, false);
+                assert_eq!(visible_ids(history), [4, 1]);
+                assert!(history.selection().is_none());
+                history.move_selection(1);
+                assert_eq!(selection(history), Some((Selection::Row(0), 4)));
+                assert!(history.filter("привет", false));
+                assert_eq!(visible_ids(history), [6, 5, 4, 2, 1]);
+                assert_eq!(selection(history), Some((Selection::Row(2), 4)));
+            },
         );
-        for id in [4, 3, 2] {
-            history.set_pinned(id, true);
-        }
-        history.filter("привет", false);
-        history.select(2);
-        assert!(history.filter("привет", true));
-        assert_eq!(visible_ids(&history), [4, 2]);
-        assert_eq!(selection(&history), Some((Selection::Row(1), 2)));
-        assert_eq!(history.recent().unwrap().id, 5);
-        assert!(history.prepend(entry(6, "Привет снова")).is_none());
-        history.set_pinned(1, true);
-        assert_eq!(visible_ids(&history), [4, 2, 1]);
-        history.set_pinned(2, false);
-        assert_eq!(visible_ids(&history), [4, 1]);
-        assert!(history.selection().is_none());
-        history.move_selection(1);
-        assert_eq!(selection(&history), Some((Selection::Row(0), 4)));
-        assert!(history.filter("привет", false));
-        assert_eq!(visible_ids(&history), [6, 5, 4, 2, 1]);
-        assert_eq!(selection(&history), Some((Selection::Row(2), 4)));
     }
 
     #[test]
     fn reordering_filtered_entries_preserves_hidden_slots_and_selection() {
-        let mut history = History::default();
-        history.replace(
+        with_history(
             vec![
                 entry(5, "A match"),
                 entry(4, "B match"),
@@ -587,30 +607,42 @@ mod tests {
                 entry(1, "E"),
             ],
             Some(5),
-        );
-        for id in [4, 3, 2] {
-            history.set_pinned(id, true);
-        }
-        history.filter("match", true);
-        history.select(1);
-        assert!(history.plan_reorder(1, 1).is_none());
-        assert!(history.plan_reorder(1, 2).is_none());
-        assert!(history.plan_reorder(1, 3).is_none());
-        let swap = history.plan_reorder(1, 0).unwrap();
-        assert!(history.apply_reorder(&swap));
-        assert!(!history.apply_reorder(&swap));
-        assert_eq!(visible_ids(&history), [2, 4]);
-        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
-        assert_eq!(history.recent().unwrap().id, 5);
-        history.filter("", false);
-        assert_eq!(visible_ids(&history), [5, 2, 3, 4, 1]);
+            |history| {
+                for id in [4, 3, 2] {
+                    history.set_pinned(id, true);
+                }
+                history.filter("match", true);
+                history.select(1);
+                assert!(history.plan_reorder(1, 1).is_none());
+                assert!(history.plan_reorder(1, 2).is_none());
+                assert!(history.plan_reorder(1, 3).is_none());
+                let swap = history.plan_reorder(1, 0).unwrap();
+                assert!(history.apply_reorder(&swap));
+                assert!(!history.apply_reorder(&swap));
+                assert_eq!(visible_ids(history), [2, 4]);
+                assert_eq!(selection(history), Some((Selection::Row(0), 2)));
+                assert_eq!(history.recent().unwrap().id, 5);
+                history.filter("", false);
+                assert_eq!(visible_ids(history), [5, 2, 3, 4, 1]);
 
-        let to_end = history.plan_reorder(0, 5).unwrap();
-        // The user can change filters while a committed request is being saved.
-        history.filter("match", false);
-        assert!(history.apply_reorder(&to_end));
-        assert_eq!(visible_ids(&history), [2, 4, 5]);
-        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
+                let to_end = history.plan_reorder(0, 5).unwrap();
+                // The user can change filters while a committed request is being saved.
+                history.filter("match", false);
+                assert!(history.apply_reorder(&to_end));
+                assert_eq!(visible_ids(history), [2, 4, 5]);
+                assert_eq!(selection(history), Some((Selection::Row(0), 2)));
+            },
+        );
+    }
+
+    fn with_history(entries: Vec<Entry>, recent_id: Option<i64>, check: impl FnOnce(&mut History)) {
+        check(&mut history_with_entries(entries, recent_id));
+    }
+
+    fn history_with_entries(entries: Vec<Entry>, recent_id: Option<i64>) -> History {
+        let mut history = History::default();
+        history.replace(entries, recent_id);
+        history
     }
 
     fn visible_ids(history: &History) -> Vec<i64> {

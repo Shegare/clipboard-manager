@@ -22,7 +22,7 @@ use crate::clipboard::{Payload, files};
 use crate::history::{Content, Entry, Reorder};
 
 use self::images::Images;
-pub use self::images::{MAX_PNG_BYTES, read_png};
+pub use self::images::{MAX_DECODE_BYTES, MAX_PNG_BYTES, limited_reader, read_png};
 
 pub const MAX_TEXT_BYTES: usize = 10 * 1024 * 1024;
 const LIMITS: Limits = Limits {
@@ -401,9 +401,10 @@ impl Store {
                 return Ok(record_copy(db, latest_id, time)?);
             }
 
-            let (entry_id, mut change) = append(db, text.as_bytes(), None, false, time, limits)?;
-            change.set_added(entry_id, Content::Text(text), time);
-            Ok(Some(change))
+            let change = append(db, text.as_bytes(), None, false, time, limits)?;
+            change
+                .with_added(time, |_| Ok(Content::Text(text)))
+                .map(Some)
         })
     }
 
@@ -437,13 +438,13 @@ impl Store {
             {
                 return Ok(record_copy(db, existing, time)?);
             }
-            let (entry_id, mut change) =
-                append(db, &checksum, Some(png.len() as i64), false, time, limits)?;
-            if change.recent_id.is_some() {
-                images.save(entry_id, png)?;
-                change.set_added(entry_id, Content::Image(images.path(entry_id)), time);
-            }
-            Ok(Some(change))
+            let change = append(db, &checksum, Some(png.len() as i64), false, time, limits)?;
+            change
+                .with_added(time, |entry_id| {
+                    images.save(entry_id, png)?;
+                    Ok(Content::Image(images.path(entry_id)))
+                })
+                .map(Some)
         })
     }
 
@@ -471,9 +472,10 @@ impl Store {
             if let Some(entry_id) = existing {
                 return Ok(record_copy(db, entry_id, time)?);
             }
-            let (entry_id, mut change) = append(db, uris.as_bytes(), None, true, time, limits)?;
-            change.set_added(entry_id, Content::Files(paths), time);
-            Ok(Some(change))
+            let change = append(db, uris.as_bytes(), None, true, time, limits)?;
+            change
+                .with_added(time, |_| Ok(Content::Files(paths)))
+                .map(Some)
         })
     }
 
@@ -582,15 +584,22 @@ impl Store {
 }
 
 impl Change {
-    fn set_added(&mut self, id: i64, content: Content, time: i64) {
-        if self.recent_id == Some(id) {
-            self.added = Some(Entry {
+    // In particular, save PNG data only when the inserted entry survives pruning.
+    fn with_added(
+        self,
+        time: i64,
+        make_content: impl FnOnce(i64) -> StorageResult<Content>,
+    ) -> StorageResult<Self> {
+        let added = match self.recent_id {
+            Some(id) => Some(Entry {
                 id,
-                content,
+                content: make_content(id)?,
                 copied_at: time,
                 pinned: false,
-            });
-        }
+            }),
+            None => None,
+        };
+        Ok(Self { added, ..self })
     }
 }
 
@@ -601,7 +610,7 @@ fn append(
     file_group: bool,
     time: i64,
     limits: Limits,
-) -> QueryResult<(i64, Change)> {
+) -> QueryResult<Change> {
     use self::text_history::dsl::*;
     let entry_id = diesel::insert_into(text_history)
         .values((
@@ -615,18 +624,15 @@ fn append(
         .get_result(db)?;
     set_recent(db, entry_id)?;
     let removed = prune(db, limits)?;
-    Ok((
-        entry_id,
-        Change {
-            added: None,
-            recent_id: (!removed.contains(&entry_id)).then_some(entry_id),
-            pruned: removed,
-            deleted: None,
-            copied: None,
-            pinned: None,
-            reordered: None,
-        },
-    ))
+    Ok(Change {
+        added: None,
+        recent_id: (!removed.contains(&entry_id)).then_some(entry_id),
+        pruned: removed,
+        deleted: None,
+        copied: None,
+        pinned: None,
+        reordered: None,
+    })
 }
 
 fn recent_id(db: &mut SqliteConnection) -> QueryResult<Option<i64>> {
@@ -670,20 +676,25 @@ fn prune(db: &mut SqliteConnection, limits: Limits) -> QueryResult<Vec<i64>> {
         .select((id, byte_size, image_bytes))
         .order((added_at.asc(), id.asc()))
         .load::<(i64, i64, Option<i64>)>(db)?;
-    let mut count = entries.len();
-    let mut bytes = entries
+    let minimum_removals = entries.len().saturating_sub(limits.entries);
+    let total_bytes = entries
         .iter()
         .map(|(_, text, png)| png.unwrap_or(*text))
         .sum::<i64>();
-    let mut removed = Vec::new();
-    for (entry_id, text, png) in entries {
-        if count <= limits.entries && bytes <= limits.bytes {
-            break;
-        }
-        count -= 1;
-        bytes -= png.unwrap_or(text);
-        removed.push(entry_id);
-    }
+    let removed: Vec<_> = entries
+        .into_iter()
+        .enumerate()
+        .scan(
+            total_bytes,
+            |remaining_bytes, (index, (entry_id, text, png))| {
+                if index >= minimum_removals && *remaining_bytes <= limits.bytes {
+                    return None;
+                }
+                *remaining_bytes -= png.unwrap_or(text);
+                Some(entry_id)
+            },
+        )
+        .collect();
     if !removed.is_empty() {
         diesel::delete(text_history.filter(id.eq_any(&removed))).execute(db)?;
     }
@@ -700,6 +711,10 @@ mod tests {
     use super::*;
     use crate::history::History;
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    fn with_store<T>(path: &Path, limits: Limits, check: impl FnOnce(&mut Store) -> T) -> T {
+        check(&mut Store::open(path, limits).unwrap())
+    }
 
     fn png(samples: &[u8], color: ExtendedColorType) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -722,31 +737,31 @@ mod tests {
     fn preview_visibility_defaults_to_shown_and_survives_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.db");
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        store
-            .record("Сохранённая запись".into(), 10, false)
-            .unwrap();
-        store.toggle_pin(1).unwrap();
-        store.touch(1, 20).unwrap();
-        revert_to(&mut store.db, "0007");
-        drop(store);
+        with_store(&path, LIMITS, |store| {
+            store
+                .record("Сохранённая запись".into(), 10, false)
+                .unwrap();
+            store.toggle_pin(1).unwrap();
+            store.touch(1, 20).unwrap();
+            revert_to(&mut store.db, "0007");
+        });
 
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        assert!(store.preview_visible().unwrap());
-        store.set_preview_visible(false).unwrap();
-        drop(store);
+        with_store(&path, LIMITS, |store| {
+            assert!(store.preview_visible().unwrap());
+            store.set_preview_visible(false).unwrap();
+        });
 
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        assert!(!store.preview_visible().unwrap());
-        let snapshot = store.load().unwrap();
-        assert_eq!(snapshot.recent_id, Some(1));
-        let [entry] = snapshot.entries.as_slice() else {
-            panic!("expected one preserved history entry");
-        };
-        assert_eq!((entry.id, entry.copied_at, entry.pinned), (1, 20, true));
-        assert_eq!(text_in(entry), "Сохранённая запись");
-        store.set_preview_visible(true).unwrap();
-        drop(store);
+        with_store(&path, LIMITS, |store| {
+            assert!(!store.preview_visible().unwrap());
+            let snapshot = store.load().unwrap();
+            assert_eq!(snapshot.recent_id, Some(1));
+            let [entry] = snapshot.entries.as_slice() else {
+                panic!("expected one preserved history entry");
+            };
+            assert_eq!((entry.id, entry.copied_at, entry.pinned), (1, 20, true));
+            assert_eq!(text_in(entry), "Сохранённая запись");
+            store.set_preview_visible(true).unwrap();
+        });
 
         assert!(
             Store::open(&path, LIMITS)
@@ -762,37 +777,39 @@ mod tests {
         let path = directory.path().join("history.db");
         let paths: Arc<[PathBuf]> =
             [PathBuf::from("/tmp/файл #.png"), PathBuf::from("/tmp/dir")].into();
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        store.record("старый текст".into(), 10, false).unwrap();
-        let image = png(&[10, 30, 50], ExtendedColorType::Rgb8);
-        store.record_image(&image, 20, false).unwrap();
-        store.toggle_pin(2).unwrap();
-        revert_to(&mut store.db, "0006");
-        drop(store);
+        let image = with_store(&path, LIMITS, |store| {
+            store.record("старый текст".into(), 10, false).unwrap();
+            let image = png(&[10, 30, 50], ExtendedColorType::Rgb8);
+            store.record_image(&image, 20, false).unwrap();
+            store.toggle_pin(2).unwrap();
+            revert_to(&mut store.db, "0006");
+            image
+        });
 
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        assert!(
+        let reversed = with_store(&path, LIMITS, |store| {
+            assert!(
+                store
+                    .record_files(paths.clone(), 30, true)
+                    .unwrap()
+                    .is_none()
+            );
+            store.record_files(paths.clone(), 30, false).unwrap();
+            store.toggle_pin(3).unwrap();
             store
-                .record_files(paths.clone(), 30, true)
+                .record(files::encode(&paths, "\n").into(), 40, false)
+                .unwrap();
+            let copied = store
+                .record_files(paths.clone(), 50, false)
                 .unwrap()
-                .is_none()
-        );
-        store.record_files(paths.clone(), 30, false).unwrap();
-        store.toggle_pin(3).unwrap();
-        store
-            .record(files::encode(&paths, "\n").into(), 40, false)
-            .unwrap();
-        let copied = store
-            .record_files(paths.clone(), 50, false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(copied.copied, Some((3, 50)));
-        assert_eq!(copied.recent_id, Some(3));
-        let reversed: Arc<[PathBuf]> = paths.iter().rev().cloned().collect();
-        store.record_files(reversed.clone(), 60, false).unwrap();
-        revert_to(&mut store.db, "0007");
-        assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
-        drop(store);
+                .unwrap();
+            assert_eq!(copied.copied, Some((3, 50)));
+            assert_eq!(copied.recent_id, Some(3));
+            let reversed: Arc<[PathBuf]> = paths.iter().rev().cloned().collect();
+            store.record_files(reversed.clone(), 60, false).unwrap();
+            revert_to(&mut store.db, "0007");
+            assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
+            reversed
+        });
 
         let snapshot = Store::open(&path, LIMITS).unwrap().load().unwrap();
         let entries = snapshot.entries;
@@ -833,12 +850,13 @@ mod tests {
             entries: 1000,
             bytes: files::encode(&paths, "\n").len() as i64,
         };
-        let mut store = Store::open(&directory.path().join("history.db"), limits).unwrap();
-        store.record("text".into(), 10, false).unwrap();
-        let change = store.record_files(paths, 20, false).unwrap().unwrap();
-        assert_eq!(change.pruned, [1]);
-        assert_eq!(store.load().unwrap().entries.len(), 1);
-        store.delete(change.added.unwrap().id, false).unwrap();
+        with_store(&directory.path().join("history.db"), limits, |store| {
+            store.record("text".into(), 10, false).unwrap();
+            let change = store.record_files(paths, 20, false).unwrap().unwrap();
+            assert_eq!(change.pruned, [1]);
+            assert_eq!(store.load().unwrap().entries.len(), 1);
+            store.delete(change.added.unwrap().id, false).unwrap();
+        });
         assert_eq!(fs::metadata(original).unwrap().len(), large_size);
     }
 
@@ -846,55 +864,56 @@ mod tests {
     fn images_deduplicate_by_pixels_and_survive_restart_with_text() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        let first = store
-            .record("старый текст".into(), 10, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        revert_to(&mut store.db, "0005");
-        drop(store);
+        let first = with_store(&path, LIMITS, |store| {
+            let first = store
+                .record("старый текст".into(), 10, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap();
+            revert_to(&mut store.db, "0005");
+            first
+        });
 
-        let mut store = Store::open(&path, LIMITS).unwrap();
         let rgb = png(&[10, 30, 50], ExtendedColorType::Rgb8);
-        let rgba = png(&[10, 30, 50, 255], ExtendedColorType::Rgba8);
-        assert!(store.record_image(&rgb, 20, true).unwrap().is_none());
-        let image = store
-            .record_image(&rgb, 20, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        store.toggle_pin(image.id).unwrap();
-        let last = store
-            .record("новый текст".into(), 30, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        let copy = store.record_image(&rgba, 40, false).unwrap().unwrap();
-        assert_eq!(copy.copied, Some((image.id, 40)));
-        let Content::Image(file) = image.content else {
-            panic!("expected image entry")
-        };
-        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
-        assert_eq!(
-            fs::metadata(file.parent().unwrap()).unwrap().mode() & 0o777,
-            0o700
-        );
-        drop(store);
+        let (image_id, last_id, file) = with_store(&path, LIMITS, |store| {
+            let rgba = png(&[10, 30, 50, 255], ExtendedColorType::Rgba8);
+            assert!(store.record_image(&rgb, 20, true).unwrap().is_none());
+            let image = store
+                .record_image(&rgb, 20, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap();
+            store.toggle_pin(image.id).unwrap();
+            let last = store
+                .record("новый текст".into(), 30, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap();
+            let copy = store.record_image(&rgba, 40, false).unwrap().unwrap();
+            assert_eq!(copy.copied, Some((image.id, 40)));
+            let Content::Image(file) = image.content else {
+                panic!("expected image entry")
+            };
+            assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(file.parent().unwrap()).unwrap().mode() & 0o777,
+                0o700
+            );
+            (image.id, last.id, file)
+        });
 
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        let snapshot = store.load().unwrap();
-        assert_eq!(snapshot.recent_id, Some(image.id));
+        let snapshot = Store::open(&path, LIMITS).unwrap().load().unwrap();
+        assert_eq!(snapshot.recent_id, Some(image_id));
         assert_eq!(
             snapshot
                 .entries
                 .iter()
                 .map(|entry| entry.id)
                 .collect::<Vec<_>>(),
-            [last.id, image.id, first.id]
+            [last_id, image_id, first.id]
         );
         assert_eq!(snapshot.entries[1].copied_at, 40);
         assert!(snapshot.entries[1].pinned);
@@ -906,35 +925,36 @@ mod tests {
     fn matching_checksum_alone_does_not_merge_different_pixels() {
         use self::text_history::dsl::*;
         let directory = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&directory.path().join("history.db"), LIMITS).unwrap();
-        let red = png(&[255, 0, 0], ExtendedColorType::Rgb8);
-        let blue = png(&[0, 0, 255], ExtendedColorType::Rgb8);
-        let earlier = store
-            .record_image(&red, 10, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        let checksum = crc32fast::hash(images::pixels(Cursor::new(&blue)).unwrap().as_bytes());
-        diesel::update(text_history.find(earlier.id))
-            .set(contents.eq(checksum.to_le_bytes().as_slice()))
-            .execute(&mut store.db)
-            .unwrap();
-        let later = store
-            .record_image(&blue, 20, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        assert_ne!(earlier.id, later.id);
-        assert_eq!(
-            store
-                .record_image(&blue, 30, false)
+        with_store(&directory.path().join("history.db"), LIMITS, |store| {
+            let red = png(&[255, 0, 0], ExtendedColorType::Rgb8);
+            let blue = png(&[0, 0, 255], ExtendedColorType::Rgb8);
+            let earlier = store
+                .record_image(&red, 10, false)
                 .unwrap()
                 .unwrap()
-                .copied,
-            Some((later.id, 30))
-        );
+                .added
+                .unwrap();
+            let checksum = crc32fast::hash(images::pixels(Cursor::new(&blue)).unwrap().as_bytes());
+            diesel::update(text_history.find(earlier.id))
+                .set(contents.eq(checksum.to_le_bytes().as_slice()))
+                .execute(&mut store.db)
+                .unwrap();
+            let later = store
+                .record_image(&blue, 20, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap();
+            assert_ne!(earlier.id, later.id);
+            assert_eq!(
+                store
+                    .record_image(&blue, 30, false)
+                    .unwrap()
+                    .unwrap()
+                    .copied,
+                Some((later.id, 30))
+            );
+        });
     }
 
     #[test]
@@ -946,55 +966,56 @@ mod tests {
             entries: 2,
             bytes: rgb.len() as i64,
         };
-        let mut store = Store::open(&path, limits).unwrap();
-        assert!(store.record_image(b"invalid", 1, false).unwrap().is_none());
-        let image = store
-            .record_image(&rgb, 10, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        let file = store.images.path(image.id);
-        assert!(file.is_file());
-
-        store.toggle_pin(image.id).unwrap();
-        assert!(
-            store
-                .record("text".into(), 20, false)
+        with_store(&path, limits, |store| {
+            assert!(store.record_image(b"invalid", 1, false).unwrap().is_none());
+            let image = store
+                .record_image(&rgb, 10, false)
                 .unwrap()
                 .unwrap()
-                .pruned
-                .is_empty()
-        );
-        assert!(store.delete(image.id, false).unwrap().is_none());
-        assert_eq!(
-            store.toggle_pin(image.id).unwrap().unwrap().pruned,
-            [image.id]
-        );
-        assert!(!file.exists());
+                .added
+                .unwrap();
+            let file = store.images.path(image.id);
+            assert!(file.is_file());
 
-        let copy = store
-            .record_image(&rgb, 30, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        assert!(store.images.path(copy.id).is_file());
-        store.delete(copy.id, false).unwrap();
-        assert!(!store.images.path(copy.id).exists());
-        store.images.save(copy.id + 1, &rgb).unwrap();
-        drop(store);
+            store.toggle_pin(image.id).unwrap();
+            assert!(
+                store
+                    .record("text".into(), 20, false)
+                    .unwrap()
+                    .unwrap()
+                    .pruned
+                    .is_empty()
+            );
+            assert!(store.delete(image.id, false).unwrap().is_none());
+            assert_eq!(
+                store.toggle_pin(image.id).unwrap().unwrap().pruned,
+                [image.id]
+            );
+            assert!(!file.exists());
 
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        let oversized = vec![0; MAX_PNG_BYTES + 1];
-        assert!(store.record_image(&oversized, 40, false).unwrap().is_none());
-        assert!(store.load().unwrap().entries.is_empty());
-        assert_eq!(
-            fs::read_dir(path.parent().unwrap().join("images"))
+            let copy = store
+                .record_image(&rgb, 30, false)
                 .unwrap()
-                .count(),
-            0
-        );
+                .unwrap()
+                .added
+                .unwrap();
+            assert!(store.images.path(copy.id).is_file());
+            store.delete(copy.id, false).unwrap();
+            assert!(!store.images.path(copy.id).exists());
+            store.images.save(copy.id + 1, &rgb).unwrap();
+        });
+
+        with_store(&path, LIMITS, |store| {
+            let oversized = vec![0; MAX_PNG_BYTES + 1];
+            assert!(store.record_image(&oversized, 40, false).unwrap().is_none());
+            assert!(store.load().unwrap().entries.is_empty());
+            assert_eq!(
+                fs::read_dir(path.parent().unwrap().join("images"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        });
     }
 
     #[test]
@@ -1005,8 +1026,7 @@ mod tests {
             .path()
             .join(OsStr::from_bytes(b"data #?%\xff/history.db"));
         let text = "  первая строка\n\tвторая\0строка  ";
-        {
-            let mut store = Store::open(&path, LIMITS).unwrap();
+        with_store(&path, LIMITS, |store| {
             revert_to(&mut store.db, "0001");
             for (entry_id, value, added, copied) in [
                 (1_i64, text, 10_i64, 50_i64),
@@ -1027,32 +1047,33 @@ mod tests {
             diesel::delete(text_history.find(4_i64))
                 .execute(&mut store.db)
                 .unwrap();
-        }
+        });
 
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        assert!(store.record(text.into(), 60, true).unwrap().is_none());
-        let snapshot = store.load().unwrap();
-        let entries = snapshot.entries;
-        assert_eq!(
-            entries.iter().map(text_in).collect::<Vec<_>>(),
-            ["C", "B", text]
-        );
-        assert_eq!(entries[2].id, 1);
-        assert!(entries.iter().all(|entry| !entry.pinned));
-        assert_eq!(snapshot.recent_id, Some(1));
-        let dates = text_history
-            .find(1_i64)
-            .select((added_at, copied_at))
-            .first::<(i64, i64)>(&mut store.db)
-            .unwrap();
-        assert_eq!(dates, (10, 50));
-        let added = store
-            .record(text.into(), 70, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        assert!(added.id > 4);
+        with_store(&path, LIMITS, |store| {
+            assert!(store.record(text.into(), 60, true).unwrap().is_none());
+            let snapshot = store.load().unwrap();
+            let entries = snapshot.entries;
+            assert_eq!(
+                entries.iter().map(text_in).collect::<Vec<_>>(),
+                ["C", "B", text]
+            );
+            assert_eq!(entries[2].id, 1);
+            assert!(entries.iter().all(|entry| !entry.pinned));
+            assert_eq!(snapshot.recent_id, Some(1));
+            let dates = text_history
+                .find(1_i64)
+                .select((added_at, copied_at))
+                .first::<(i64, i64)>(&mut store.db)
+                .unwrap();
+            assert_eq!(dates, (10, 50));
+            let added = store
+                .record(text.into(), 70, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap();
+            assert!(added.id > 4);
+        });
         assert_eq!(
             fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
             0o700
@@ -1065,46 +1086,48 @@ mod tests {
         use self::text_history::dsl::*;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        let first = store
-            .record("Тест".into(), 10, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        let copied = store.record("Тест".into(), 20, false).unwrap().unwrap();
-        assert!(copied.added.is_none());
-        assert_eq!(copied.recent_id, Some(first.id));
-        store.record("Тест2".into(), 30, false).unwrap();
-        store.touch(first.id, 35).unwrap();
-        let new_id = store
-            .record("Тест".into(), 40, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap()
-            .id;
-        let copied = store.record("Тест".into(), 50, false).unwrap().unwrap();
-        assert!(copied.added.is_none());
-        assert_eq!(copied.copied, Some((new_id, 50)));
+        let new_id = with_store(&path, LIMITS, |store| {
+            let first = store
+                .record("Тест".into(), 10, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap();
+            let copied = store.record("Тест".into(), 20, false).unwrap().unwrap();
+            assert!(copied.added.is_none());
+            assert_eq!(copied.recent_id, Some(first.id));
+            store.record("Тест2".into(), 30, false).unwrap();
+            store.touch(first.id, 35).unwrap();
+            let new_id = store
+                .record("Тест".into(), 40, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap()
+                .id;
+            let copied = store.record("Тест".into(), 50, false).unwrap().unwrap();
+            assert!(copied.added.is_none());
+            assert_eq!(copied.copied, Some((new_id, 50)));
 
-        // Downgrading would reintroduce the old uniqueness rule. Keep all rows on failure.
-        revert_to(&mut store.db, "0002");
-        assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
-        drop(store);
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        let entries = store.load().unwrap().entries;
-        assert_eq!(
-            entries.iter().map(text_in).collect::<Vec<_>>(),
-            ["Тест", "Тест2", "Тест"]
-        );
-        assert_eq!(entries[0].id, new_id);
-        let times = text_history
-            .select((added_at, copied_at))
-            .order(id.desc())
-            .load::<(i64, i64)>(&mut store.db)
-            .unwrap();
-        assert_eq!(times, [(40, 50), (30, 30), (10, 35)]);
+            // Downgrading would reintroduce the old uniqueness rule. Keep all rows on failure.
+            revert_to(&mut store.db, "0002");
+            assert!(store.db.revert_last_migration(MIGRATIONS).is_err());
+            new_id
+        });
+        with_store(&path, LIMITS, |store| {
+            let entries = store.load().unwrap().entries;
+            assert_eq!(
+                entries.iter().map(text_in).collect::<Vec<_>>(),
+                ["Тест", "Тест2", "Тест"]
+            );
+            assert_eq!(entries[0].id, new_id);
+            let times = text_history
+                .select((added_at, copied_at))
+                .order(id.desc())
+                .load::<(i64, i64)>(&mut store.db)
+                .unwrap();
+            assert_eq!(times, [(40, 50), (30, 30), (10, 35)]);
+        });
     }
 
     fn text_in(entry: &Entry) -> &str {
@@ -1118,68 +1141,67 @@ mod tests {
     fn manual_order_survives_migration_reorder_copy_and_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.db");
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        for (text, time) in [
-            ("E", 10),
-            ("D пара", 20),
-            ("C", 30),
-            ("B пара", 40),
-            ("A", 50),
-        ] {
-            store.record(text.into(), time, false).unwrap();
-        }
-        store.toggle_pin(2).unwrap();
-        store.toggle_pin(4).unwrap();
-        revert_to(&mut store.db, "0004");
-        drop(store);
+        with_store(&path, LIMITS, |store| {
+            for (text, time) in [
+                ("E", 10),
+                ("D пара", 20),
+                ("C", 30),
+                ("B пара", 40),
+                ("A", 50),
+            ] {
+                store.record(text.into(), time, false).unwrap();
+            }
+            store.toggle_pin(2).unwrap();
+            store.toggle_pin(4).unwrap();
+            revert_to(&mut store.db, "0004");
+        });
 
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        let snapshot = store.load().unwrap();
-        assert_eq!(snapshot.recent_id, Some(5));
-        assert_eq!(
-            snapshot
-                .entries
-                .iter()
-                .map(|entry| (entry.id, entry.copied_at, entry.pinned))
-                .collect::<Vec<_>>(),
-            [
-                (5, 50, false),
-                (4, 40, true),
-                (3, 30, false),
-                (2, 20, true),
-                (1, 10, false)
-            ]
-        );
-        let mut history = History::default();
-        history.replace(snapshot.entries, snapshot.recent_id);
-        history.filter("пара", true);
-        let move_up = history.plan_reorder(1, 0).unwrap();
-        let stale_move = history.plan_reorder(1, 0).unwrap();
-        let change = store.reorder(move_up).unwrap().unwrap();
-        assert_eq!(change.recent_id, Some(5));
-        assert!(store.reorder(stale_move).unwrap().is_none());
-        assert!(history.apply_reorder(&change.reordered.unwrap()));
-        history.filter("", false);
-        store
-            .reorder(history.plan_reorder(0, 5).unwrap())
-            .unwrap()
-            .unwrap();
+        let new_id = with_store(&path, LIMITS, |store| {
+            let snapshot = store.load().unwrap();
+            assert_eq!(snapshot.recent_id, Some(5));
+            assert_eq!(
+                snapshot
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.id, entry.copied_at, entry.pinned))
+                    .collect::<Vec<_>>(),
+                [
+                    (5, 50, false),
+                    (4, 40, true),
+                    (3, 30, false),
+                    (2, 20, true),
+                    (1, 10, false)
+                ]
+            );
+            let mut history = History::default();
+            history.replace(snapshot.entries, snapshot.recent_id);
+            history.filter("пара", true);
+            let move_up = history.plan_reorder(1, 0).unwrap();
+            let stale_move = history.plan_reorder(1, 0).unwrap();
+            let change = store.reorder(move_up).unwrap().unwrap();
+            assert_eq!(change.recent_id, Some(5));
+            assert!(store.reorder(stale_move).unwrap().is_none());
+            assert!(history.apply_reorder(&change.reordered.unwrap()));
+            history.filter("", false);
+            store
+                .reorder(history.plan_reorder(0, 5).unwrap())
+                .unwrap()
+                .unwrap();
 
-        let copy = store.record("A".into(), 60, false).unwrap().unwrap();
-        assert_eq!(copy.copied, Some((5, 60)));
-        assert!(copy.added.is_none());
-        assert_eq!(store.touch(2, 65).unwrap().unwrap().copied, Some((2, 65)));
-        let new_id = store
-            .record("новая".into(), 70, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap()
-            .id;
-        drop(store);
+            let copy = store.record("A".into(), 60, false).unwrap().unwrap();
+            assert_eq!(copy.copied, Some((5, 60)));
+            assert!(copy.added.is_none());
+            assert_eq!(store.touch(2, 65).unwrap().unwrap().copied, Some((2, 65)));
+            store
+                .record("новая".into(), 70, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap()
+                .id
+        });
 
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        let snapshot = store.load().unwrap();
+        let snapshot = Store::open(&path, LIMITS).unwrap().load().unwrap();
         assert_eq!(snapshot.recent_id, Some(new_id));
         assert_eq!(
             snapshot
@@ -1202,123 +1224,134 @@ mod tests {
     fn count_and_byte_limits_evict_by_added_date_and_keep_the_newest_ids() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
-        let mut store = Store::open(
-            &path,
-            Limits {
-                entries: 3,
-                bytes: 6,
-            },
-        )
-        .unwrap();
-        let a = store
-            .record("a".into(), 10, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        store.touch(a.id, 40).unwrap();
-        let mut record = |text: &str, time| store.record(text.into(), time, false).unwrap();
-        let b = record("b", 20).unwrap().added.unwrap();
-        let c = record("c", 30).unwrap().added.unwrap();
-        let d = record("d", 50).unwrap();
-        assert_eq!(d.pruned, [a.id]);
-        let d = d.added.unwrap();
-        let e = record("ёж!", 60).unwrap();
-        assert_eq!(e.pruned, [b.id, c.id]);
-        let e = e.added.unwrap();
-        assert!(e.id > d.id);
-        assert!(record("too big", 70).is_none());
-        assert_eq!(record("x", 15).unwrap().added.map(|entry| entry.id), None);
-        assert_eq!(
-            store
-                .load()
+        let limits = Limits {
+            entries: 3,
+            bytes: 6,
+        };
+        let newest_id = with_store(&path, limits, |store| {
+            let a = store
+                .record("a".into(), 10, false)
                 .unwrap()
-                .entries
-                .iter()
-                .map(|entry| entry.id)
-                .collect::<Vec<_>>(),
-            [e.id, d.id]
-        );
+                .unwrap()
+                .added
+                .unwrap();
+            store.touch(a.id, 40).unwrap();
+            let [b, c, d, e, oversized, outdated] = [
+                ("b", 20),
+                ("c", 30),
+                ("d", 50),
+                ("ёж!", 60),
+                ("too big", 70),
+                ("x", 15),
+            ]
+            .map(|(text, time)| store.record(text.into(), time, false).unwrap());
+            let b = b.unwrap().added.unwrap();
+            let c = c.unwrap().added.unwrap();
+            let d = d.unwrap();
+            assert_eq!(d.pruned, [a.id]);
+            let d = d.added.unwrap();
+            let e = e.unwrap();
+            assert_eq!(e.pruned, [b.id, c.id]);
+            let newest_id = e.added.unwrap().id;
+            assert!(newest_id > d.id);
+            assert!(oversized.is_none());
+            assert!(outdated.unwrap().added.is_none());
+            assert_eq!(
+                store
+                    .load()
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>(),
+                [newest_id, d.id]
+            );
+            newest_id
+        });
 
-        let mut store = Store::open(
+        let snapshot = Store::open(
             &path,
             Limits {
                 entries: 1,
                 bytes: 6,
             },
         )
+        .unwrap()
+        .load()
         .unwrap();
-        let snapshot = store.load().unwrap();
-        assert_eq!(snapshot.entries[0].id, e.id);
+        assert_eq!(snapshot.entries[0].id, newest_id);
         assert_eq!(snapshot.recent_id, None);
     }
 
     #[test]
     fn rejects_text_over_the_per_entry_limit() {
         let directory = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&directory.path().join("data/history.db"), LIMITS).unwrap();
-        assert!(
-            store
-                .record("x".repeat(MAX_TEXT_BYTES + 1).into(), 1, false)
-                .unwrap()
-                .is_none()
-        );
-        assert!(store.load().unwrap().entries.is_empty());
+        with_store(&directory.path().join("data/history.db"), LIMITS, |store| {
+            assert!(
+                store
+                    .record("x".repeat(MAX_TEXT_BYTES + 1).into(), 1, false)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(store.load().unwrap().entries.is_empty());
+        });
     }
 
     #[test]
     fn pins_survive_restart_and_require_confirmation_to_delete() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        let a = store
-            .record("A".into(), 10, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        let b = store
-            .record("B".into(), 20, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        assert_eq!(
-            store.toggle_pin(a.id).unwrap().unwrap().pinned,
-            Some((a.id, true))
-        );
-        assert!(store.delete(a.id, false).unwrap().is_none());
-        drop(store);
-
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        let snapshot = store.load().unwrap();
-        assert_eq!(snapshot.recent_id, Some(b.id));
-        assert_eq!(
-            snapshot
-                .entries
-                .iter()
-                .map(|entry| (entry.id, entry.copied_at, entry.pinned))
-                .collect::<Vec<_>>(),
-            [(b.id, 20, false), (a.id, 10, true)]
-        );
-        store.toggle_pin(b.id).unwrap();
-        assert!(
-            store
-                .record("B".into(), 30, false)
+        let (a, b) = with_store(&path, LIMITS, |store| {
+            let a = store
+                .record("A".into(), 10, false)
                 .unwrap()
                 .unwrap()
                 .added
-                .is_none()
-        );
-        assert!(store.load().unwrap().entries[0].pinned);
-        assert_eq!(
-            store.delete(a.id, true).unwrap().unwrap().deleted,
-            Some(a.id)
-        );
-        let snapshot = store.load().unwrap();
-        assert_eq!(snapshot.recent_id, Some(b.id));
-        assert_eq!(snapshot.entries.len(), 1);
-        assert!(snapshot.entries[0].pinned);
+                .unwrap();
+            let b = store
+                .record("B".into(), 20, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap();
+            assert_eq!(
+                store.toggle_pin(a.id).unwrap().unwrap().pinned,
+                Some((a.id, true))
+            );
+            assert!(store.delete(a.id, false).unwrap().is_none());
+            (a, b)
+        });
+
+        with_store(&path, LIMITS, |store| {
+            let snapshot = store.load().unwrap();
+            assert_eq!(snapshot.recent_id, Some(b.id));
+            assert_eq!(
+                snapshot
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.id, entry.copied_at, entry.pinned))
+                    .collect::<Vec<_>>(),
+                [(b.id, 20, false), (a.id, 10, true)]
+            );
+            store.toggle_pin(b.id).unwrap();
+            assert!(
+                store
+                    .record("B".into(), 30, false)
+                    .unwrap()
+                    .unwrap()
+                    .added
+                    .is_none()
+            );
+            assert!(store.load().unwrap().entries[0].pinned);
+            assert_eq!(
+                store.delete(a.id, true).unwrap().unwrap().deleted,
+                Some(a.id)
+            );
+            let snapshot = store.load().unwrap();
+            assert_eq!(snapshot.recent_id, Some(b.id));
+            assert_eq!(snapshot.entries.len(), 1);
+            assert!(snapshot.entries[0].pinned);
+        });
     }
 
     #[test]
@@ -1329,89 +1362,93 @@ mod tests {
             entries: 2,
             bytes: 7,
         };
-        let mut store = Store::open(&path, limits).unwrap();
-        let a = store
-            .record("123456".into(), 10, false)
-            .unwrap()
-            .unwrap()
-            .added
-            .unwrap();
-        store.toggle_pin(a.id).unwrap();
-        let b = store.record("1".into(), 20, false).unwrap().unwrap();
-        assert!(b.pruned.is_empty());
-        let b = b.added.unwrap();
-        let c = store.record("22".into(), 30, false).unwrap().unwrap();
-        assert!(c.pruned.is_empty());
-        let c = c.added.unwrap();
-        let d = store.record("333".into(), 40, false).unwrap().unwrap();
-        assert_eq!(d.pruned, [b.id]);
-        let d = d.added.unwrap();
-        let e = store.record("666666".into(), 50, false).unwrap().unwrap();
-        assert_eq!(e.pruned, [c.id, d.id]);
-        let e = e.added.unwrap();
-        drop(store);
+        let (a, e) = with_store(&path, limits, |store| {
+            let a = store
+                .record("123456".into(), 10, false)
+                .unwrap()
+                .unwrap()
+                .added
+                .unwrap();
+            store.toggle_pin(a.id).unwrap();
+            let b = store.record("1".into(), 20, false).unwrap().unwrap();
+            assert!(b.pruned.is_empty());
+            let b = b.added.unwrap();
+            let c = store.record("22".into(), 30, false).unwrap().unwrap();
+            assert!(c.pruned.is_empty());
+            let c = c.added.unwrap();
+            let d = store.record("333".into(), 40, false).unwrap().unwrap();
+            assert_eq!(d.pruned, [b.id]);
+            let d = d.added.unwrap();
+            let e = store.record("666666".into(), 50, false).unwrap().unwrap();
+            assert_eq!(e.pruned, [c.id, d.id]);
+            let e = e.added.unwrap();
+            (a, e)
+        });
 
-        let mut store = Store::open(&path, limits).unwrap();
-        let snapshot = store.load().unwrap();
-        assert_eq!(
-            snapshot
-                .entries
-                .iter()
-                .map(|entry| (entry.id, entry.pinned))
-                .collect::<Vec<_>>(),
-            [(e.id, false), (a.id, true)]
-        );
-        let unpinned = store.toggle_pin(a.id).unwrap().unwrap();
-        assert_eq!(unpinned.pruned, [a.id]);
-        assert!(unpinned.pinned.is_none());
-        assert_eq!(store.load().unwrap().entries.len(), 1);
+        with_store(&path, limits, |store| {
+            let snapshot = store.load().unwrap();
+            assert_eq!(
+                snapshot
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.id, entry.pinned))
+                    .collect::<Vec<_>>(),
+                [(e.id, false), (a.id, true)]
+            );
+            let unpinned = store.toggle_pin(a.id).unwrap().unwrap();
+            assert_eq!(unpinned.pruned, [a.id]);
+            assert!(unpinned.pinned.is_none());
+            assert_eq!(store.load().unwrap().entries.len(), 1);
+        });
     }
 
     #[test]
     fn deletion_clears_only_the_deleted_recent_and_remains_deleted_after_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        store.record("A".into(), 10, false).unwrap();
-        store.record("B".into(), 20, false).unwrap();
-        store.record("C".into(), 30, false).unwrap();
-        let ids = store
-            .load()
-            .unwrap()
-            .entries
-            .into_iter()
-            .map(|entry| entry.id)
-            .collect::<Vec<_>>();
-        let chosen = store.touch(ids[2], 40).unwrap().unwrap();
-        assert_eq!(chosen.copied, Some((ids[2], 40)));
-        assert_eq!(
-            store.delete(ids[1], false).unwrap().unwrap().recent_id,
-            Some(ids[2])
-        );
-        drop(store);
-
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        assert_eq!(store.load().unwrap().recent_id, Some(ids[2]));
-        let deleted = store.delete(ids[2], false).unwrap().unwrap();
-        assert_eq!(deleted.deleted, Some(ids[2]));
-        assert_eq!(deleted.recent_id, None);
-        assert!(store.touch(ids[2], 45).unwrap().is_none());
-        drop(store);
-
-        let mut store = Store::open(&path, LIMITS).unwrap();
-        assert!(store.record("A".into(), 50, true).unwrap().is_none());
-        let snapshot = store.load().unwrap();
-        assert_eq!(snapshot.recent_id, None);
-        assert_eq!(snapshot.entries.len(), 1);
-        assert_eq!(snapshot.entries[0].id, ids[0]);
-        assert!(
-            store
-                .record("A".into(), 60, false)
+        let ids = with_store(&path, LIMITS, |store| {
+            store.record("A".into(), 10, false).unwrap();
+            store.record("B".into(), 20, false).unwrap();
+            store.record("C".into(), 30, false).unwrap();
+            let ids = store
+                .load()
                 .unwrap()
-                .unwrap()
-                .added
-                .is_some()
-        );
+                .entries
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>();
+            let chosen = store.touch(ids[2], 40).unwrap().unwrap();
+            assert_eq!(chosen.copied, Some((ids[2], 40)));
+            assert_eq!(
+                store.delete(ids[1], false).unwrap().unwrap().recent_id,
+                Some(ids[2])
+            );
+            ids
+        });
+
+        with_store(&path, LIMITS, |store| {
+            assert_eq!(store.load().unwrap().recent_id, Some(ids[2]));
+            let deleted = store.delete(ids[2], false).unwrap().unwrap();
+            assert_eq!(deleted.deleted, Some(ids[2]));
+            assert_eq!(deleted.recent_id, None);
+            assert!(store.touch(ids[2], 45).unwrap().is_none());
+        });
+
+        with_store(&path, LIMITS, |store| {
+            assert!(store.record("A".into(), 50, true).unwrap().is_none());
+            let snapshot = store.load().unwrap();
+            assert_eq!(snapshot.recent_id, None);
+            assert_eq!(snapshot.entries.len(), 1);
+            assert_eq!(snapshot.entries[0].id, ids[0]);
+            assert!(
+                store
+                    .record("A".into(), 60, false)
+                    .unwrap()
+                    .unwrap()
+                    .added
+                    .is_some()
+            );
+        });
     }
 
     #[test]

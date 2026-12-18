@@ -26,12 +26,11 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args_os().skip(1);
-    let argument = args.next();
-    if args.next().is_some() {
+    let args = env::args_os().skip(1);
+    if args.len() > 1 {
         return Err(USAGE.into());
     }
-    let command = match argument.as_deref() {
+    let command = match args.last().as_deref() {
         None => Some(Command::Show),
         Some(value) if value == "show" => Some(Command::Show),
         Some(value) if value == "toggle" => Some(Command::Toggle),

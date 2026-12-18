@@ -110,15 +110,16 @@ mod tests {
         tray.activate(0, 0);
         for (visible, visibility_label) in [(false, "Показать"), (true, "Скрыть")] {
             tray.window_visible = visible;
-            let mut menu = tray.menu().into_iter();
-            for label in [visibility_label, "Выход"] {
-                let Some(MenuItem::Standard(item)) = menu.next() else {
+            let menu = tray.menu();
+            let labels = [visibility_label, "Выход"];
+            assert_eq!(menu.len(), labels.len());
+            for (item, label) in menu.into_iter().zip(labels) {
+                let MenuItem::Standard(item) = item else {
                     panic!("Missing tray menu item: {label}");
                 };
                 assert_eq!(item.label, label);
                 (item.activate)(&mut tray);
             }
-            assert!(menu.next().is_none());
         }
         assert_eq!(
             received.try_iter().collect::<Vec<_>>(),

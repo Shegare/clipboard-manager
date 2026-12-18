@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
+use std::iter::once;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -33,9 +34,11 @@ fn uri_lines(text: &str) -> impl Iterator<Item = &str> {
 }
 
 pub fn web_links(text: &str) -> bool {
-    let mut lines = uri_lines(text).peekable();
-    lines.peek().is_some()
-        && lines.all(|uri| uri.starts_with("https://") || uri.starts_with("http://"))
+    uri_lines(text)
+        .try_fold(false, |_, uri| {
+            (uri.starts_with("https://") || uri.starts_with("http://")).then_some(true)
+        })
+        .unwrap_or(false)
 }
 
 pub fn decode(text: &str) -> Option<Vec<PathBuf>> {
@@ -74,13 +77,13 @@ fn decode_uri(uri: &str) -> Option<PathBuf> {
 }
 
 pub fn encode(paths: &[PathBuf], newline: &str) -> String {
-    let mut uris = String::new();
-    for path in paths {
-        uris.push_str("file://");
-        uris.push_str(&percent_encode(path.as_os_str().as_bytes(), URI_PATH).to_string());
-        uris.push_str(newline);
-    }
-    uris
+    paths
+        .iter()
+        .flat_map(|path| {
+            let encoded_path = percent_encode(path.as_os_str().as_bytes(), URI_PATH);
+            once("file://").chain(encoded_path).chain(once(newline))
+        })
+        .collect()
 }
 
 pub fn check_access(paths: &[PathBuf]) -> io::Result<()> {
@@ -105,6 +108,15 @@ pub fn accessible_metadata(path: &Path) -> io::Result<Metadata> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_links_require_at_least_one_uri_and_reject_mixed_lists() {
+        assert!(web_links(
+            "# comment\r\nhttps://example.test/a\r\nhttp://example.test/b\n"
+        ));
+        assert!(!web_links("# comment\n\n"));
+        assert!(!web_links("https://example.test/a\nfile:///tmp/b\n"));
+    }
 
     #[test]
     fn file_uris_round_trip_order_and_raw_filename_bytes() {
