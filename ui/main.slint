@@ -117,13 +117,13 @@ component FileKindIcon inherits ThemedIcon {
     width: 18px;
     height: 18px;
     tint: Theme.accent;
-    source: kind == FilePreviewIcon.image ? @image-url("../assets/file-image.svg")
-        : kind == FilePreviewIcon.pdf ? @image-url("../assets/file-pdf.svg")
-        : kind == FilePreviewIcon.video ? @image-url("../assets/file-video.svg")
-        : kind == FilePreviewIcon.audio ? @image-url("../assets/file-audio.svg")
-        : kind == FilePreviewIcon.archive ? @image-url("../assets/file-archive.svg")
-        : kind == FilePreviewIcon.folder ? @image-url("../assets/file-folder.svg")
-        : @image-url("../assets/file.svg");
+    source: kind == FilePreviewIcon.image ? @image-url("../assets/icons/file-image.svg")
+        : kind == FilePreviewIcon.pdf ? @image-url("../assets/icons/file-pdf.svg")
+        : kind == FilePreviewIcon.video ? @image-url("../assets/icons/file-video.svg")
+        : kind == FilePreviewIcon.audio ? @image-url("../assets/icons/file-audio.svg")
+        : kind == FilePreviewIcon.archive ? @image-url("../assets/icons/file-archive.svg")
+        : kind == FilePreviewIcon.folder ? @image-url("../assets/icons/file-folder.svg")
+        : @image-url("../assets/icons/file.svg");
 }
 
 export struct ThumbnailStrip {
@@ -141,14 +141,14 @@ component PinGlyph inherits Rectangle {
     ThemedIcon {
         width: parent.width;
         height: parent.height;
-        source: @image-url("../assets/pin-needle.svg");
+        source: @image-url("../assets/icons/pin-needle.svg");
         tint: root.pinned ? Theme.pin-needle : root.glyph-color;
     }
 
     ThemedIcon {
         width: parent.width;
         height: parent.height;
-        source: root.pinned ? @image-url("../assets/pin-filled.svg") : @image-url("../assets/pin-outline.svg");
+        source: root.pinned ? @image-url("../assets/icons/pin-filled.svg") : @image-url("../assets/icons/pin-outline.svg");
         tint: root.glyph-color;
     }
 }
@@ -184,7 +184,7 @@ component ActionButton inherits Rectangle {
             width: 18px;
             height: 18px;
             y: (parent.height - self.height) / 2;
-            source: root.active ? @image-url("../assets/preview-visible.svg") : @image-url("../assets/preview-hidden.svg");
+            source: root.active ? @image-url("../assets/icons/preview-visible.svg") : @image-url("../assets/icons/preview-hidden.svg");
             tint: root.active || pointer.has-hover ? Theme.accent : Theme.muted;
         }
         if root.label != "": Text {
@@ -286,7 +286,7 @@ component HistoryRow inherits Rectangle {
             height: 16px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            source: @image-url("../assets/history-folder.svg");
+            source: @image-url("../assets/icons/history-folder.svg");
             tint: Theme.accent;
         }
         if entry.image-key != "" && !root.has-thumbnail: ThemedIcon {
@@ -294,7 +294,7 @@ component HistoryRow inherits Rectangle {
             height: 16px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            source: @image-url("../assets/history-image.svg");
+            source: @image-url("../assets/icons/history-image.svg");
             tint: Theme.accent;
         }
         if root.has-thumbnail: Image {
@@ -697,7 +697,7 @@ export component ClipboardWindow inherits Window {
                         y: (parent.height - self.height) / 2;
                         width: Theme.search-icon-size;
                         height: Theme.search-icon-size;
-                        source: @image-url("../assets/search.svg");
+                        source: @image-url("../assets/icons/search.svg");
                         tint: search.has-focus ? Theme.accent : Theme.muted;
                     }
 
@@ -828,7 +828,7 @@ export component ClipboardWindow inherits Window {
                             y: 0px;
                             width: Theme.row-corner;
                             height: parent.height;
-                            source: @image-url("../assets/recent-accent.svg");
+                            source: @image-url("../assets/icons/recent-accent.svg");
                             tint: Theme.accent;
                         }
 
@@ -1223,7 +1223,7 @@ export component ClipboardWindow inherits Window {
         height: 12px;
         x: root.width - 14px;
         y: root.height - 14px;
-        source: @image-url("../assets/resize-corner.svg");
+        source: @image-url("../assets/icons/resize-corner.svg");
         tint: Theme.border;
     }
 
