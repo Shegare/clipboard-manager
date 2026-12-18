@@ -74,11 +74,41 @@ export struct ThumbnailStrip {
     items: [HistoryThumbnail],
 }
 
+component PinGlyph inherits Rectangle {
+    in property <bool> pinned;
+    in property <bool> hovered;
+    private property <brush> glyph-color: pinned ? Theme.pin-active : hovered ? Theme.accent : Theme.muted;
+    width: Theme.pin-size;
+    height: Theme.pin-size;
+
+    Path {
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.pinned ? Theme.pin-needle : root.glyph-color;
+        stroke-width: 1.1px;
+        stroke-line-cap: round;
+        commands: "M14.66 16.23 L17.32 20.47";
+    }
+
+    Path {
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.glyph-color;
+        stroke-width: 1.1px;
+        fill: root.pinned ? root.glyph-color : transparent;
+        commands: "M3.82 6.51 L10.60 2.25 Q11.45 1.72 11.98 2.57 L12.94 4.09 Q13.47 4.94 12.62 5.47"
+            + " L11.77 6.00 L14.01 9.56 L18.65 10.18 Q19.43 10.29 19.91 11.05 L20.76 12.40 L8.56 20.06"
+            + " L7.71 18.71 Q7.23 17.95 7.48 17.20 L8.93 12.75 L6.69 9.19 L5.85 9.73"
+            + " Q5.00 10.26 4.47 9.41 L3.51 7.89 Q2.98 7.04 3.82 6.51 Z";
+    }
+}
+
 component ActionButton inherits Rectangle {
     in property <string> label;
     in property <brush> label-color: Theme.text;
     in property <bool> active;
     in property <bool> quiet;
+    in property <bool> show-pin;
     callback clicked;
 
     border-radius: Theme.row-corner;
@@ -90,11 +120,20 @@ component ActionButton inherits Rectangle {
     accessible-label: label;
     accessible-action-default => { root.clicked(); }
 
-    Text {
-        text: root.label;
-        color: root.active || pointer.has-hover ? Theme.accent : root.label-color;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    HorizontalLayout {
+        alignment: center;
+        spacing: 5px;
+        if root.show-pin: PinGlyph {
+            pinned: root.active;
+            hovered: pointer.has-hover;
+            y: (parent.height - self.height) / 2;
+        }
+        if root.label != "": Text {
+            text: root.label;
+            color: root.active || pointer.has-hover ? Theme.accent : root.label-color;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
 
     pointer := TouchArea {
@@ -250,8 +289,10 @@ component HistoryRow inherits Rectangle {
         height: parent.height - 8px;
         quiet: true;
         active: root.entry.pinned;
-        label: root.entry.pinned ? "★" : "☆";
+        show-pin: true;
         accessible-label: root.entry.pinned ? "Снять закрепление" : "Закрепить запись";
+        accessible-checkable: true;
+        accessible-checked: self.active;
         clicked => { root.toggle-pin(); }
     }
 
@@ -540,12 +581,11 @@ export component ClipboardWindow inherits Window {
     min-height: root.window-min-height * 1px;
     max-width: root.window-max-width * 1px;
     max-height: root.window-max-height * 1px;
-    background: transparent;
+    background: Theme.background;
     default-font-size: Theme.label-size;
     forward-focus: search;
 
     Rectangle {
-        background: Theme.background;
         border-color: Theme.border;
         border-width: 1px;
         border-radius: Theme.corner;
@@ -665,9 +705,10 @@ export component ClipboardWindow inherits Window {
 
                 ActionButton {
                     width: 140px;
-                    label: root.pinned-only ? "★ Закреплённые" : "☆ Закреплённые";
+                    label: "Закреплённые";
                     label-color: Theme.muted;
                     active: root.pinned-only;
+                    show-pin: true;
                     accessible-checkable: true;
                     accessible-checked: self.active;
                     clicked => { root.toggle-pinned-filter(); }
@@ -698,13 +739,16 @@ export component ClipboardWindow inherits Window {
                         accessible-label: "Последний выбранный: " + root.recent-entry.summary;
                         accessible-action-default => { root.copy-recent(); }
 
-                        Rectangle {
+                        Path {
                             x: 0px;
-                            y: 5px;
-                            width: Theme.recent-accent-width;
-                            height: parent.height - 2 * self.y;
-                            border-radius: 2px;
-                            background: Theme.accent;
+                            y: 0px;
+                            width: Theme.row-corner;
+                            height: parent.height;
+                            viewbox-width: 8;
+                            viewbox-height: 62;
+                            fill: Theme.accent;
+                            commands: "M8 0 A8 8 0 0 0 0 8 V54 A8 8 0 0 0 8 62"
+                                + " V59 A5 5 0 0 1 3 54 V8 A5 5 0 0 1 8 3 Z";
                         }
 
                         VerticalLayout {
@@ -869,12 +913,12 @@ export component ClipboardWindow inherits Window {
                     border-width: 1px;
                     border-color: Theme.border;
                     border-radius: Theme.row-corner;
+                    accessible-role: groupbox;
+                    accessible-label: "Предпросмотр";
 
                     VerticalLayout {
                         padding: 14px;
                         spacing: 10px;
-
-                        if !root.has-picture: Caption { text: "Предпросмотр"; }
 
                         if root.has-picture: Rectangle {
                             private property <bool> compact: self.width < 230px;
