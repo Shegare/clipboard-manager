@@ -103,12 +103,14 @@ component PinGlyph inherits Rectangle {
     }
 }
 
+enum ActionIcon { none, pin, preview }
+
 component ActionButton inherits Rectangle {
     in property <string> label;
     in property <brush> label-color: Theme.text;
     in property <bool> active;
     in property <bool> quiet;
-    in property <bool> show-pin;
+    in property <ActionIcon> glyph;
     callback clicked;
 
     border-radius: Theme.row-corner;
@@ -123,10 +125,22 @@ component ActionButton inherits Rectangle {
     HorizontalLayout {
         alignment: center;
         spacing: 5px;
-        if root.show-pin: PinGlyph {
+        if root.glyph == ActionIcon.pin: PinGlyph {
             pinned: root.active;
             hovered: pointer.has-hover;
             y: (parent.height - self.height) / 2;
+        }
+        if root.glyph == ActionIcon.preview: Path {
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            viewbox-width: 20;
+            viewbox-height: 20;
+            stroke: root.active || pointer.has-hover ? Theme.accent : Theme.muted;
+            stroke-width: 1.3px;
+            stroke-line-cap: round;
+            commands: "M4 3 H16 Q18 3 18 5 V15 Q18 17 16 17 H4 Q2 17 2 15 V5 Q2 3 4 3 Z"
+                + (root.active ? " M12 3 V17 M15 7 V13" : " M12 5 V7 M12 9 V11 M12 13 V15");
         }
         if root.label != "": Text {
             text: root.label;
@@ -289,7 +303,7 @@ component HistoryRow inherits Rectangle {
         height: parent.height - 8px;
         quiet: true;
         active: root.entry.pinned;
-        show-pin: true;
+        glyph: ActionIcon.pin;
         accessible-label: root.entry.pinned ? "Снять закрепление" : "Закрепить запись";
         accessible-checkable: true;
         accessible-checked: self.active;
@@ -322,6 +336,8 @@ export component ClipboardWindow inherits Window {
     in property <bool> has-recent;
     in property <bool> recent-selected;
     private property <bool> stacked: panels.width <= 480px;
+    private property <bool> preview-visible: true;
+    private property <bool> show-divider: root.preview-visible && !root.stacked;
     private property <bool> show-times: panels.width > 315px;
     private property <float> history-share: 0.48;
     in property <[string]> preview-blocks;
@@ -391,11 +407,12 @@ export component ClipboardWindow inherits Window {
         root.cancel-reorder();
         root.reset-history-scroll();
         root.history-share = 0.48;
+        root.preview-visible = true;
         search.focus();
     }
 
-    changed stacked => {
-        if (root.stacked && divider.focused) {
+    changed show-divider => {
+        if (!root.show-divider && divider.focused) {
             width-handle.focus();
         }
     }
@@ -410,14 +427,14 @@ export component ClipboardWindow inherits Window {
                     search.focus();
                 } else if (height-handle.focused) {
                     width-handle.focus();
-                } else if (divider.focused || root.stacked) {
+                } else if (divider.focused || !root.show-divider) {
                     height-handle.focus();
                 } else {
                     divider.focus();
                 }
             } else if (width-handle.focused) {
                 height-handle.focus();
-            } else if (height-handle.focused && !root.stacked) {
+            } else if (height-handle.focused && root.show-divider) {
                 divider.focus();
             } else if (height-handle.focused || divider.focused) {
                 search.focus();
@@ -708,24 +725,35 @@ export component ClipboardWindow inherits Window {
                     label: "Закреплённые";
                     label-color: Theme.muted;
                     active: root.pinned-only;
-                    show-pin: true;
+                    glyph: ActionIcon.pin;
                     accessible-checkable: true;
                     accessible-checked: self.active;
                     clicked => { root.toggle-pinned-filter(); }
+                }
+
+                ActionButton {
+                    width: Theme.toolbar-height;
+                    glyph: ActionIcon.preview;
+                    active: root.preview-visible;
+                    accessible-label: root.preview-visible ? "Скрыть предпросмотр" : "Показать предпросмотр";
+                    accessible-checkable: true;
+                    accessible-checked: self.active;
+                    clicked => { root.preview-visible = !root.preview-visible; }
                 }
             }
 
             panels := Rectangle {
                 private property <length> stacked-gap: 8px;
                 private property <length> horizontal-space: max(0px, self.width - Theme.panel-gap);
+                private property <length> split-width: round(self.horizontal-space * root.history-share / 1px) * 1px;
                 private property <length> history-height: max(0px, self.height - self.stacked-gap) * 0.63;
                 vertical-stretch: 1;
 
                 history-panel := VerticalLayout {
                     x: 0px;
                     y: 0px;
-                    width: root.stacked ? parent.width : round(parent.horizontal-space * root.history-share / 1px) * 1px;
-                    height: root.stacked ? parent.history-height : parent.height;
+                    width: root.show-divider ? parent.split-width : parent.width;
+                    height: root.preview-visible && root.stacked ? parent.history-height : parent.height;
                     spacing: 8px;
 
                     if root.has-recent: Rectangle {
@@ -747,8 +775,9 @@ export component ClipboardWindow inherits Window {
                             viewbox-width: 8;
                             viewbox-height: 62;
                             fill: Theme.accent;
-                            commands: "M8 0 A8 8 0 0 0 0 8 V54 A8 8 0 0 0 8 62"
-                                + " V59 A5 5 0 0 1 3 54 V8 A5 5 0 0 1 8 3 Z";
+                            commands: "M6.27 .19 A8 8 0 0 0 0 8 V54 A8 8 0 0 0 6.27 61.81"
+                                + " A1.5 1.5 0 0 0 6.92 58.88 A5 5 0 0 1 3 54 V8"
+                                + " A5 5 0 0 1 6.92 3.12 A1.5 1.5 0 0 0 6.27 .19 Z";
                         }
 
                         VerticalLayout {
@@ -870,7 +899,7 @@ export component ClipboardWindow inherits Window {
                 }
 
                 divider := ResizeHandle {
-                    visible: !root.stacked;
+                    visible: root.show-divider;
                     x: history-panel.width;
                     y: 0px;
                     width: Theme.panel-gap;
@@ -904,8 +933,9 @@ export component ClipboardWindow inherits Window {
                 }
 
                 preview-panel := Rectangle {
-                    x: root.stacked ? 0px : history-panel.width + Theme.panel-gap;
-                    y: root.stacked ? history-panel.height + parent.stacked-gap : 0px;
+                    visible: root.preview-visible;
+                    x: root.stacked ? 0px : parent.split-width + Theme.panel-gap;
+                    y: root.stacked ? parent.history-height + parent.stacked-gap : 0px;
                     width: max(0px, parent.width - self.x);
                     height: max(0px, parent.height - self.y);
                     clip: true;
