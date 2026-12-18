@@ -14,11 +14,11 @@ use wayland_client::{Connection, QueueHandle};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use xkbcommon::xkb;
 
+use crate::config::{Dev, millis};
+
 use super::State;
 
 pub const APP_ID: &str = "clipboard-manager";
-const IPC_TIMEOUT: Duration = Duration::from_millis(40);
-const FOCUS_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Deserialize)]
 struct Window {
@@ -34,6 +34,7 @@ enum NiriResponse {
 fn focused_window(
     expected_peer: Option<UCred>,
     timeout: Duration,
+    reply_limit_kib: u32,
 ) -> io::Result<(UCred, Option<Window>)> {
     let path = std::env::var_os("NIRI_SOCKET")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "NIRI_SOCKET is unset"))?;
@@ -46,7 +47,7 @@ fn focused_window(
     stream.set_write_timeout(Some(timeout))?;
     stream.write_all(b"\"FocusedWindow\"\n")?;
     let reply = BufReader::new(stream)
-        .take(1024 * 1024)
+        .take(u64::from(reply_limit_kib) * 1024)
         .lines()
         .next()
         .transpose()?
@@ -62,28 +63,40 @@ pub struct Target {
     peer: UCred,
     id: u64,
     terminal: bool,
+    dev: Dev,
 }
 
 impl Target {
-    pub fn capture() -> Option<Self> {
-        let (peer, window) = focused_window(None, IPC_TIMEOUT).ok()?;
+    pub fn capture(dev: Dev) -> Option<Self> {
+        let (peer, window) = focused_window(
+            None,
+            millis(dev.niri_ipc_timeout_ms),
+            dev.niri_reply_limit_kib,
+        )
+        .ok()?;
         let window = window?;
         let app_id = window.app_id.as_deref().unwrap_or_default();
         (app_id != APP_ID).then(|| Self {
             peer,
             id: window.id,
             terminal: is_terminal(app_id),
+            dev,
         })
     }
 
     pub fn confirm(self, copy_id: u64) -> Option<Attempt> {
-        let (_, manager) = focused_window(Some(self.peer), IPC_TIMEOUT).ok()?;
+        let (_, manager) = focused_window(
+            Some(self.peer),
+            millis(self.dev.niri_ipc_timeout_ms),
+            self.dev.niri_reply_limit_kib,
+        )
+        .ok()?;
         let manager = manager.filter(|window| window.app_id.as_deref() == Some(APP_ID))?;
         Some(Attempt {
             target: self,
             manager_id: manager.id,
             copy_id,
-            deadline: Instant::now() + FOCUS_TIMEOUT,
+            deadline: Instant::now() + millis(self.dev.paste_focus_timeout_ms),
         })
     }
 }
@@ -140,7 +153,12 @@ impl Attempt {
                 "Paste focus was not restored in time",
             ));
         }
-        let (_, window) = focused_window(Some(compositor), remaining.min(IPC_TIMEOUT))?;
+        let dev = self.target.dev;
+        let (_, window) = focused_window(
+            Some(compositor),
+            remaining.min(millis(dev.niri_ipc_timeout_ms)),
+            dev.niri_reply_limit_kib,
+        )?;
         Ok(self.classify_focus(window.map(|window| window.id), Instant::now()))
     }
 
@@ -266,15 +284,17 @@ mod tests {
     fn waits_for_only_the_saved_target_and_honors_the_deadline() {
         let now = Instant::now();
         let (peer, _) = UnixStream::pair().unwrap();
+        let dev = Dev::default();
         let attempt = Attempt {
             target: Target {
                 peer: sockopt::socket_peercred(&peer).unwrap(),
                 id: 1,
                 terminal: false,
+                dev,
             },
             manager_id: 2,
             copy_id: 3,
-            deadline: now + FOCUS_TIMEOUT,
+            deadline: now + millis(dev.paste_focus_timeout_ms),
         };
         assert_eq!(attempt.classify_focus(Some(1), now), Focus::Target);
         assert_eq!(attempt.classify_focus(Some(2), now), Focus::Restoring);

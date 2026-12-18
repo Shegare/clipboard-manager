@@ -1,0 +1,79 @@
+[Palette]
+background = "#000000"
+surface = "#04100f"
+text = "#e8fffb"
+muted = "#9abdb7"
+border = "#1d4a47"
+selected = "#103a35"
+accent = "#2dd4bf"
+icon = "#0b2522"
+pin_active = "#2dd4bf"
+pin_needle = "#9abdb7"
+image_background = "#020b0a"
+overlay = "#000000b3"
+
+[Fonts]
+mono = "Noto Sans Mono"
+label_size = 14
+caption_size = 11
+preview_size = 13
+preview_line_height = 1.2
+
+[Window]
+width = 720
+height = 440
+history_share = 48
+min_width = 350
+max_width = 0
+min_height = 310
+max_height = 720
+stacked_at_width = 480
+hide_time_at_width = 315
+stacked_history_share = 63
+min_history_share = 28
+max_history_share = 72
+panel_resize_step = 4
+window_resize_step = 24
+zoom_wheel_step = 40
+zoom_step_factor = 1.2
+zoom_max_steps = 3
+zoom_out_limit = 4.0
+zoom_in_limit = 8.0
+
+[Layout]
+panel_padding = 16
+panel_padding_right = 21
+panel_padding_bottom = 19
+panel_gap = 16
+toolbar_height = 42
+toolbar_gap = 8
+content_gap = 12
+search_padding = 11
+search_icon_size = 15
+search_icon_gap = 10
+recent_padding = 9
+pin_size = 16
+item_height = 44
+row_gap = 4
+grip_width = 24
+scrollbar_gutter = 16
+drag_threshold = 5
+drag_edge = 26
+drag_scroll_step = 8
+corner = 14
+row_corner = 8
+icon_corner = 6
+recent_height = 62
+resize_border_width = 9
+stacked_gap = 8
+preview_padding = 14
+preview_compact_at_width = 230
+confirmation_width = 390
+resize_handle_length = 40
+
+[History]
+# 0 снимает соответствующий лимит. Закреплённые записи сохраняются.
+max_entries = 1000
+max_mib = 1024
+max_age_days = 0
+age_from = "added" # "last_copy" учитывает дату последнего копирования

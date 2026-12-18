@@ -13,6 +13,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Model, PlatformError, SharedS
 
 use crate::clipboard::paste::{self, Target};
 use crate::clipboard::{self, CopyRequest, Failure};
+use crate::config::{Config, Dev};
 use crate::history::{Content, Entry, History, Selection};
 use crate::ipc::{Command, Reply, Server};
 use crate::{storage, tray};
@@ -29,8 +30,15 @@ enum Event {
     ThumbnailReady(pictures::ThumbnailReady),
 }
 
-pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
+#[derive(Default)]
+struct PasteState {
+    pending_hide: Cell<Option<u64>>,
+    target: Cell<Option<Target>>,
+}
+
+pub fn run(server: Server, initial_show: bool, config: Config) -> Result<(), Box<dyn Error>> {
     let window = ClipboardWindow::new()?;
+    apply_config(&window, &config);
     slint::set_xdg_app_id(paste::APP_ID)?;
     let resize_window = window.as_weak();
     window.on_resize_window(move |width, height| {
@@ -39,8 +47,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         }
     });
     let history = Rc::new(RefCell::new(History::default()));
-    let pending = Rc::new(Cell::new(None));
-    let paste_target = Rc::new(Cell::new(None::<Target>));
+    let paste_state = Rc::new(PasteState::default());
     let rows = Rc::new(VecModel::default());
     window.set_entries(rows.clone().into());
     let (tray_visibility, visibility_changes) = mpsc::channel();
@@ -51,14 +58,14 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         if let Some(window) = date_window.upgrade() {
             let history = date_history.borrow();
             let today = Local::now().date_naive();
-            refresh_rows(&date_rows, &history, today);
+            refresh_rows(&window, &date_rows, &history, today);
             show_recent(&window, &history, today);
         }
     });
 
     let weak_window = window.as_weak();
     let event_history = history.clone();
-    let event_pending = pending.clone();
+    let event_paste = paste_state.clone();
     let event_visibility = tray_visibility.clone();
     let (events, receiver) = mpsc::channel();
     let event_window = window.as_weak();
@@ -68,7 +75,9 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         }
     };
     let notify_history = notify.clone();
-    let storage = storage::Worker::start(move |event| notify_history(Event::History(event)));
+    let storage = storage::Worker::start(config.history, config.dev, move |event| {
+        notify_history(Event::History(event))
+    });
     if let Err(error) = &storage {
         eprintln!("clipboard-manager: Failed to start history storage: {error}");
         notify(Event::History(storage::Event::Unavailable));
@@ -91,7 +100,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     let clipboard_recorder = recorder.clone();
     let notify_preview = notify.clone();
     let notify_thumbnail = notify.clone();
-    let clipboard = clipboard::start(move |event| match event {
+    let clipboard = clipboard::start(config.dev, move |event| match event {
         clipboard::Event::Captured { payload, initial } => {
             if let Some(recorder) = &clipboard_recorder {
                 recorder.capture(payload, initial);
@@ -116,7 +125,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     }
 
     let preview = Rc::new(
-        Preview::start(move |ready| {
+        Preview::start(config.dev, move |ready| {
             notify_preview(Event::PreviewReady(ready));
         })
         .map_err(|error| {
@@ -124,9 +133,12 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         })?,
     );
     let thumbnails = Rc::new(
-        Thumbnails::start(move |ready| notify_thumbnail(Event::ThumbnailReady(ready))).map_err(
-            |error| std::io::Error::other(format!("Failed to start thumbnail worker: {error}")),
-        )?,
+        Thumbnails::start(config.dev, move |ready| {
+            notify_thumbnail(Event::ThumbnailReady(ready))
+        })
+        .map_err(|error| {
+            std::io::Error::other(format!("Failed to start thumbnail worker: {error}"))
+        })?,
     );
     let thumbnail_window = window.as_weak();
     let thumbnail_history = history.clone();
@@ -139,7 +151,6 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         }
     });
     let event_preview = preview.clone();
-    let event_target = paste_target.clone();
     let event_clipboard = clipboard.as_ref().ok().cloned();
     window.on_receive_events(move || {
         let Some(window) = weak_window.upgrade() else {
@@ -187,7 +198,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     window.set_error_message("Не удалось сохранить или загрузить историю".into());
                 }
                 Event::ClipboardUnavailable(failure) => {
-                    event_pending.set(None);
+                    event_paste.pending_hide.set(None);
                     let message = match failure {
                         Failure::Connection => "Нет подключения к Wayland",
                         Failure::MissingProtocol => {
@@ -201,10 +212,13 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                     };
                     window.set_error_message(message.into());
                 }
-                Event::Copied(id) if event_pending.get() == Some(id) => {
-                    let paste = event_target.take().and_then(|target| target.confirm(id));
+                Event::Copied(id) if event_paste.pending_hide.get() == Some(id) => {
+                    let paste = event_paste
+                        .target
+                        .take()
+                        .and_then(|target| target.confirm(id));
                     if let Err(error) =
-                        hide(&window, &event_pending, &event_visibility, &event_preview)
+                        hide(&window, &event_paste, &event_visibility, &event_preview)
                     {
                         show_window_error(&window, &error);
                     } else if let Some(paste) = paste
@@ -301,7 +315,10 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
         {
             if entry.pinned {
                 delete_target.set(Some(entry.id));
-                window.invoke_open_delete_prompt(entry_summary(entry));
+                window.invoke_open_delete_prompt(entry_summary(
+                    entry,
+                    window.get_summary_chars() as usize,
+                ));
             } else {
                 recorder.delete(entry.id, false);
             }
@@ -347,10 +364,10 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
 
     let copy_window = window.as_weak();
     let copy_history = history.clone();
-    let copy_pending = pending.clone();
+    let copy_paste = paste_state.clone();
     let sequence = Cell::new(0);
     window.on_copy_selection(move |confirm| {
-        if copy_pending.get().is_some() {
+        if copy_paste.pending_hide.get().is_some() {
             return;
         }
         let history = copy_history.borrow();
@@ -371,7 +388,7 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
                 .as_ref()
                 .is_ok_and(|sender| sender.send(clipboard::Command::Copy(request)).is_ok())
             {
-                copy_pending.set(hide_request);
+                copy_paste.pending_hide.set(hide_request);
                 window.set_error_message(SharedString::default());
             } else {
                 show_copy_error(&window);
@@ -422,14 +439,14 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     });
 
     let dismiss_window = window.as_weak();
-    let dismiss_pending = pending.clone();
+    let dismiss_paste = paste_state.clone();
     let dismiss_visibility = tray_visibility.clone();
     let dismiss_preview = preview.clone();
     window.on_dismiss(move || {
         if let Some(window) = dismiss_window.upgrade()
             && let Err(error) = hide(
                 &window,
-                &dismiss_pending,
+                &dismiss_paste,
                 &dismiss_visibility,
                 &dismiss_preview,
             )
@@ -447,17 +464,24 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     });
 
     if initial_show {
-        show(&window, &history, &tray_visibility, &preview, &paste_target)?;
+        show(
+            &window,
+            &history,
+            &tray_visibility,
+            &preview,
+            &paste_state,
+            config.dev,
+        )?;
     }
     let quit_reply = Rc::new(Cell::new(None));
     let dispatch = connect_commands(
         &window,
         history,
-        pending,
+        paste_state,
         tray_visibility,
         preview,
         quit_reply.clone(),
-        paste_target,
+        config.dev,
     );
     let ipc_dispatch = dispatch.clone();
     server.start(move |command, reply| ipc_dispatch(command, Some(reply)))?;
@@ -477,14 +501,91 @@ pub fn run(server: Server, initial_show: bool) -> Result<(), Box<dyn Error>> {
     result.map_err(Into::into)
 }
 
+fn apply_config(window: &ClipboardWindow, config: &Config) {
+    let theme = window.global::<Theme>();
+    let palette = &config.palette;
+    theme.set_background(palette.background.0.into());
+    theme.set_surface(palette.surface.0.into());
+    theme.set_text(palette.text.0.into());
+    theme.set_muted(palette.muted.0.into());
+    theme.set_border(palette.border.0.into());
+    theme.set_selected(palette.selected.0.into());
+    theme.set_accent(palette.accent.0.into());
+    theme.set_icon(palette.icon.0.into());
+    theme.set_pin_active(palette.pin_active.0.into());
+    theme.set_pin_needle(palette.pin_needle.0.into());
+    theme.set_image_background(palette.image_background.0.into());
+    theme.set_overlay(palette.overlay.0.into());
+
+    let fonts = &config.fonts;
+    theme.set_mono(fonts.mono.as_str().into());
+    theme.set_label_size(fonts.label_size.into());
+    theme.set_caption_size(fonts.caption_size.into());
+    theme.set_preview_size(fonts.preview_size.into());
+    theme.set_preview_line_height(fonts.preview_line_height);
+
+    let layout = &config.layout;
+    theme.set_panel_padding(layout.panel_padding.into());
+    theme.set_panel_padding_right(layout.panel_padding_right.into());
+    theme.set_panel_padding_bottom(layout.panel_padding_bottom.into());
+    theme.set_panel_gap(layout.panel_gap.into());
+    theme.set_toolbar_height(layout.toolbar_height.into());
+    theme.set_toolbar_gap(layout.toolbar_gap.into());
+    theme.set_content_gap(layout.content_gap.into());
+    theme.set_search_padding(layout.search_padding.into());
+    theme.set_search_icon_size(layout.search_icon_size.into());
+    theme.set_search_icon_gap(layout.search_icon_gap.into());
+    theme.set_recent_padding(layout.recent_padding.into());
+    theme.set_pin_size(layout.pin_size.into());
+    theme.set_item_height(layout.item_height.into());
+    theme.set_row_gap(layout.row_gap.into());
+    theme.set_grip_width(layout.grip_width.into());
+    theme.set_scrollbar_gutter(layout.scrollbar_gutter.into());
+    theme.set_drag_threshold(layout.drag_threshold.into());
+    theme.set_drag_edge(layout.drag_edge.into());
+    theme.set_drag_scroll_step(layout.drag_scroll_step.into());
+    theme.set_corner(layout.corner.into());
+    theme.set_row_corner(layout.row_corner.into());
+    theme.set_icon_corner(layout.icon_corner.into());
+    theme.set_recent_height(layout.recent_height.into());
+    theme.set_resize_border_width(layout.resize_border_width.into());
+    theme.set_stacked_gap(layout.stacked_gap.into());
+    theme.set_preview_padding(layout.preview_padding.into());
+    theme.set_preview_compact_at_width(layout.preview_compact_at_width.into());
+    theme.set_confirmation_width(layout.confirmation_width.into());
+    theme.set_resize_handle_length(layout.resize_handle_length.into());
+    theme.set_drag_interval(config.dev.drag_interval_ms.into());
+
+    window.set_initial_width(config.window.width);
+    window.set_initial_height(config.window.height);
+    window.set_initial_history_share(f32::from(config.window.history_share) / 100.0);
+    window.set_configured_min_width(config.window.min_width);
+    window.set_configured_max_width(config.window.max_width);
+    window.set_configured_min_height(config.window.min_height);
+    window.set_configured_max_height(config.window.max_height);
+    window.set_stacked_at_width(config.window.stacked_at_width.into());
+    window.set_hide_time_at_width(config.window.hide_time_at_width.into());
+    window.set_stacked_history_share(f32::from(config.window.stacked_history_share) / 100.0);
+    window.set_min_history_share(f32::from(config.window.min_history_share) / 100.0);
+    window.set_max_history_share(f32::from(config.window.max_history_share) / 100.0);
+    window.set_panel_resize_step(f32::from(config.window.panel_resize_step) / 100.0);
+    window.set_window_resize_step(config.window.window_resize_step.into());
+    window.set_zoom_wheel_step(config.window.zoom_wheel_step.into());
+    window.set_zoom_step_factor(config.window.zoom_step_factor);
+    window.set_zoom_max_steps(config.window.zoom_max_steps.into());
+    window.set_zoom_out_limit(config.window.zoom_out_limit);
+    window.set_zoom_in_limit(config.window.zoom_in_limit);
+    window.set_summary_chars(config.dev.summary_chars.into());
+}
+
 fn connect_commands(
     window: &ClipboardWindow,
     history: Rc<RefCell<History>>,
-    pending: Rc<Cell<Option<u64>>>,
+    paste_state: Rc<PasteState>,
     tray_visibility: Sender<bool>,
     preview: Rc<Preview>,
     quit_reply: Rc<Cell<Option<Reply>>>,
-    paste_target: Rc<Cell<Option<Target>>>,
+    dev: Dev,
 ) -> impl Fn(Command, Option<Reply>) + Clone + Send + 'static {
     let window_weak = window.as_weak();
     let (commands, receiver) = mpsc::channel::<(Command, Option<Reply>)>();
@@ -495,12 +596,17 @@ fn connect_commands(
         for (command, reply) in receiver.try_iter() {
             let result = match command {
                 Command::Toggle if window.window().is_visible() => {
-                    hide(&window, &pending, &tray_visibility, &preview)
+                    hide(&window, &paste_state, &tray_visibility, &preview)
                 }
-                Command::Show | Command::Toggle => {
-                    show(&window, &history, &tray_visibility, &preview, &paste_target)
-                }
-                Command::Hide => hide(&window, &pending, &tray_visibility, &preview),
+                Command::Show | Command::Toggle => show(
+                    &window,
+                    &history,
+                    &tray_visibility,
+                    &preview,
+                    &paste_state,
+                    dev,
+                ),
+                Command::Hide => hide(&window, &paste_state, &tray_visibility, &preview),
                 Command::Daemon => Ok(()),
                 Command::Quit => {
                     if slint::quit_event_loop().is_ok() {
@@ -534,7 +640,8 @@ fn show(
     history: &RefCell<History>,
     tray_visibility: &Sender<bool>,
     preview: &Preview,
-    paste_target: &Cell<Option<Target>>,
+    paste_state: &PasteState,
+    dev: Dev,
 ) -> Result<(), PlatformError> {
     if !window.window().is_visible() {
         history.borrow_mut().clear_selection();
@@ -545,7 +652,7 @@ fn show(
         geometry::reset(window);
         window.invoke_refresh_dates();
         window.invoke_reset_view();
-        paste_target.set(Target::capture());
+        paste_state.target.set(Target::capture(dev));
         window.show()?;
         window.invoke_refresh_thumbnails();
         let _ = tray_visibility.send(true);
@@ -555,11 +662,11 @@ fn show(
 
 fn hide(
     window: &ClipboardWindow,
-    pending: &Cell<Option<u64>>,
+    paste_state: &PasteState,
     tray_visibility: &Sender<bool>,
     preview: &Preview,
 ) -> Result<(), PlatformError> {
-    pending.set(None);
+    paste_state.pending_hide.set(None);
     window.hide()?;
     window.invoke_cancel_reorder();
     window.invoke_finish_deletion(false);
@@ -605,13 +712,19 @@ fn apply_history_change(
     if let Some(entry) = change.added
         && let Some(entry) = history.prepend(entry)
     {
-        rows.insert(0, row_item(entry, today));
+        rows.insert(
+            0,
+            row_item(entry, today, window.get_summary_chars() as usize),
+        );
         window.invoke_on_prepend();
     }
     if let Some((id, time)) = change.copied
         && let Some((index, entry)) = history.update_copy_time(id, time)
     {
-        rows.set_row_data(index, row_item(entry, today));
+        rows.set_row_data(
+            index,
+            row_item(entry, today, window.get_summary_chars() as usize),
+        );
     }
     if let Some((id, _)) = change.copied
         && history
@@ -622,12 +735,12 @@ fn apply_history_change(
     }
     if let Some((id, pinned)) = change.pinned {
         history.set_pinned(id, pinned);
-        refresh_rows(rows, history, today);
+        refresh_rows(window, rows, history, today);
     }
     if let Some(reorder) = change.reordered
         && history.apply_reorder(&reorder)
     {
-        refresh_rows(rows, history, today);
+        refresh_rows(window, rows, history, today);
     }
     history.set_recent(change.recent_id);
     show_recent(window, history, today);
@@ -657,26 +770,31 @@ fn show_recent(window: &ClipboardWindow, history: &History, today: NaiveDate) {
     window.set_has_recent(recent.is_some());
     window.set_recent_entry(
         recent
-            .map(|entry| row_item(entry, today))
+            .map(|entry| row_item(entry, today, window.get_summary_chars() as usize))
             .unwrap_or_default(),
     );
 }
 
-fn refresh_rows(rows: &VecModel<HistoryItem>, history: &History, today: NaiveDate) {
+fn refresh_rows(
+    window: &ClipboardWindow,
+    rows: &VecModel<HistoryItem>,
+    history: &History,
+    today: NaiveDate,
+) {
     rows.set_vec(
         history
             .visible_entries()
-            .map(|entry| row_item(entry, today))
+            .map(|entry| row_item(entry, today, window.get_summary_chars() as usize))
             .collect::<Vec<_>>(),
     );
 }
 
-fn row_item(entry: &Entry, today: NaiveDate) -> HistoryItem {
+fn row_item(entry: &Entry, today: NaiveDate, summary_chars: usize) -> HistoryItem {
     let copied_time = DateTime::from_timestamp_millis(entry.copied_at)
         .map(|date| format_copy_time(date.with_timezone(&Local).naive_local(), today))
         .unwrap_or_default();
     HistoryItem {
-        summary: entry_summary(entry),
+        summary: entry_summary(entry, summary_chars),
         copied_time: copied_time.into(),
         pinned: entry.pinned,
         file_group: matches!(entry.content, Content::Files(_)),
@@ -687,9 +805,9 @@ fn row_item(entry: &Entry, today: NaiveDate) -> HistoryItem {
     }
 }
 
-fn entry_summary(entry: &Entry) -> SharedString {
+fn entry_summary(entry: &Entry, summary_chars: usize) -> SharedString {
     match &entry.content {
-        Content::Text(text) => summarize(text),
+        Content::Text(text) => summarize(text, summary_chars),
         Content::Image(_) => "Изображение".into(),
         Content::Files(paths) => match paths.as_ref() {
             [path] => summarize(
@@ -697,6 +815,7 @@ fn entry_summary(entry: &Entry) -> SharedString {
                     .file_name()
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy(),
+                summary_chars,
             ),
             group => format!("Группа файлов ({})", group.len()).into(),
         },
@@ -731,9 +850,9 @@ fn format_copy_time(timestamp: NaiveDateTime, today: NaiveDate) -> String {
     }
 }
 
-fn summarize(text: &str) -> SharedString {
+fn summarize(text: &str, summary_chars: usize) -> SharedString {
     text.chars()
-        .take(240)
+        .take(summary_chars)
         .map(|character| {
             if character.is_whitespace() {
                 ' '

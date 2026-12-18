@@ -39,6 +39,7 @@ impl WorkArea {
     }
 
     fn limits(bounds: i32, minimum: i32, maximum: i32) -> (i32, i32) {
+        let maximum = if maximum == 0 { i32::MAX } else { maximum };
         let maximum = if bounds > 0 {
             maximum.min(bounds)
         } else {
@@ -110,8 +111,16 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WorkArea {
 
 pub(super) fn reset(window: &ClipboardWindow) {
     let area = WorkArea::query().unwrap_or_default();
-    let (min_width, max_width) = WorkArea::limits(area.width, 350, i32::MAX);
-    let (min_height, max_height) = WorkArea::limits(area.height, 310, 720);
+    let (min_width, max_width) = WorkArea::limits(
+        area.width,
+        window.get_configured_min_width(),
+        window.get_configured_max_width(),
+    );
+    let (min_height, max_height) = WorkArea::limits(
+        area.height,
+        window.get_configured_min_height(),
+        window.get_configured_max_height(),
+    );
     window.set_window_min_width(min_width);
     window.set_window_max_width(max_width);
     window.set_window_min_height(min_height);
@@ -143,7 +152,7 @@ mod tests {
         assert_eq!(WorkArea::limits(1080, 310, 720), (310, 720));
         assert_eq!(WorkArea::limits(640, 310, 720), (310, 640));
         assert_eq!(WorkArea::limits(280, 310, 720), (280, 280));
-        assert_eq!(WorkArea::limits(325, 350, i32::MAX), (325, 325));
+        assert_eq!(WorkArea::limits(325, 350, 0), (325, 325));
         assert_eq!(WorkArea::limits(0, 310, 720), (310, 720));
     }
 }

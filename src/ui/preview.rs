@@ -9,11 +9,10 @@ use std::thread;
 
 use slint::{Image, SharedString, VecModel};
 
+use crate::config::Dev;
 use crate::history::{Content, Entry};
 
 use super::{ClipboardWindow, files, pictures};
-
-const BLOCK_BYTES: usize = 2048;
 
 struct Request {
     generation: u64,
@@ -36,10 +35,11 @@ pub(super) struct Preview {
     selected_id: Cell<Option<i64>>,
     generation: Arc<AtomicU64>,
     requests: Sender<Request>,
+    block_bytes: usize,
 }
 
 impl Preview {
-    pub(super) fn start(notify: impl Fn(Ready) + Send + 'static) -> io::Result<Self> {
+    pub(super) fn start(dev: Dev, notify: impl Fn(Ready) + Send + 'static) -> io::Result<Self> {
         let (requests, receiver) = mpsc::channel::<Request>();
         let generation = Arc::new(AtomicU64::new(0));
         let current = generation.clone();
@@ -52,15 +52,15 @@ impl Preview {
                     }
                     let content = match request.content {
                         Content::Text(text) => Rendered::Text(
-                            text_blocks(&text)
+                            text_blocks(&text, dev.preview_block_bytes)
                                 .take_while(|_| {
                                     request.generation == current.load(Ordering::Relaxed)
                                 })
                                 .map(SharedString::from)
                                 .collect(),
                         ),
-                        Content::Image(path) => load_image(path),
-                        Content::Files(paths) => Rendered::Files(files::load(&paths, || {
+                        Content::Image(path) => load_image(path, dev),
+                        Content::Files(paths) => Rendered::Files(files::load(&paths, dev, || {
                             request.generation == current.load(Ordering::Relaxed)
                         })),
                     };
@@ -76,6 +76,7 @@ impl Preview {
             selected_id: Cell::new(None),
             generation,
             requests,
+            block_bytes: dev.preview_block_bytes,
         })
     }
 
@@ -101,7 +102,7 @@ impl Preview {
             return;
         };
         if let Content::Text(text) = &entry.content
-            && text.len() <= BLOCK_BYTES
+            && text.len() <= self.block_bytes
         {
             let block = SharedString::from(text.as_ref());
             window.set_preview_blocks(Rc::new(VecModel::from(vec![block])).into());
@@ -145,8 +146,8 @@ impl Preview {
     }
 }
 
-fn load_image(path: PathBuf) -> Rendered {
-    match pictures::load_png(&path) {
+fn load_image(path: PathBuf, dev: Dev) -> Rendered {
+    match pictures::load_png(&path, dev) {
         Ok(image) => Rendered::Image(pictures::pixel_buffer(image.into_rgba8())),
         Err(error) => {
             eprintln!("clipboard-manager: Failed to load the image preview: {error}");
@@ -155,16 +156,16 @@ fn load_image(path: PathBuf) -> Rendered {
     }
 }
 
-fn text_blocks(mut text: &str) -> impl Iterator<Item = &str> {
+fn text_blocks(mut text: &str, block_bytes: usize) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if text.is_empty() {
             return None;
         }
-        if text.len() <= BLOCK_BYTES {
+        if text.len() <= block_bytes {
             return Some(std::mem::take(&mut text));
         }
 
-        let limit = text.floor_char_boundary(BLOCK_BYTES);
+        let limit = text.floor_char_boundary(block_bytes);
         let prefix = &text[..limit];
         let line_prefix = if text.as_bytes().get(limit) == Some(&b'\n') {
             &text[..limit + 1]
@@ -192,13 +193,16 @@ fn text_blocks(mut text: &str) -> impl Iterator<Item = &str> {
 mod tests {
     use super::*;
 
+    const BLOCK_BYTES: usize = 16;
+
     #[test]
     fn preview_blocks_keep_multiline_text_and_blank_lines() {
-        let first = "a".repeat(BLOCK_BYTES - 4);
+        let block_bytes = Dev::default().preview_block_bytes;
+        let first = "a".repeat(block_bytes - 4);
         let text = format!("{first}\r\n\r\n\r\nпоследняя строка\n");
 
         assert_eq!(
-            text_blocks(&text).collect::<Vec<_>>(),
+            text_blocks(&text, block_bytes).collect::<Vec<_>>(),
             [format!("{first}\r\n"), "\r\nпоследняя строка\n".into()]
         );
     }
@@ -206,7 +210,7 @@ mod tests {
     #[test]
     fn preview_blocks_bound_the_size_without_splitting_unicode_characters() {
         let text = "🦀й界".repeat(BLOCK_BYTES);
-        let blocks = text_blocks(&text).collect::<Vec<_>>();
+        let blocks = text_blocks(&text, BLOCK_BYTES).collect::<Vec<_>>();
 
         assert!(blocks.len() > 1);
         assert!(blocks.iter().all(|block| block.len() <= BLOCK_BYTES));
@@ -219,7 +223,7 @@ mod tests {
         let text = format!("{first}\r\nnext");
 
         assert_eq!(
-            text_blocks(&text).collect::<Vec<_>>(),
+            text_blocks(&text, BLOCK_BYTES).collect::<Vec<_>>(),
             [first, "next".into()]
         );
     }

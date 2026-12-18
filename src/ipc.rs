@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
-const RETRY_DELAY: Duration = Duration::from_millis(25);
+use crate::config::{Dev, millis};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -38,10 +36,11 @@ impl Command {
 pub struct Endpoint {
     socket: PathBuf,
     lock: PathBuf,
+    dev: Dev,
 }
 
 impl Endpoint {
-    pub fn from_environment() -> io::Result<Self> {
+    pub fn from_environment(dev: Dev) -> io::Result<Self> {
         let runtime = env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -49,10 +48,10 @@ impl Endpoint {
         let display = env::var_os("WAYLAND_DISPLAY")
             .filter(|name| !name.is_empty())
             .ok_or_else(|| io::Error::other("WAYLAND_DISPLAY is not set"))?;
-        Self::new(&runtime, &runtime.join(display))
+        Self::new(&runtime, &runtime.join(display), dev)
     }
 
-    fn new(runtime: &Path, display: &Path) -> io::Result<Self> {
+    fn new(runtime: &Path, display: &Path, dev: Dev) -> io::Result<Self> {
         let directory = runtime.join("clipboard-manager");
         match DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
@@ -67,6 +66,7 @@ impl Endpoint {
         Ok(Self {
             socket: directory.join(format!("{name}.sock")),
             lock: directory.join(format!("{name}.lock")),
+            dev,
         })
     }
 
@@ -85,7 +85,7 @@ impl Endpoint {
     }
 
     pub fn route(&self, command: Command) -> io::Result<Option<File>> {
-        wait_until_ready(|| {
+        wait_until_ready(self.dev, || {
             if let Some(lock) = self.try_lock()? {
                 return Ok(Some(Some(lock)));
             }
@@ -97,7 +97,7 @@ impl Endpoint {
         &self,
         mut check_child: impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
-        wait_until_ready(|| {
+        wait_until_ready(self.dev, || {
             check_child()?;
             Ok(self.send(Command::Daemon)?.then_some(()))
         })
@@ -116,7 +116,7 @@ impl Endpoint {
             }
             Err(error) => return Err(error),
         };
-        match Self::exchange(stream, command) {
+        match Self::exchange(stream, command, millis(self.dev.ipc_io_timeout_ms)) {
             Ok(()) => Ok(true),
             // A second toggle could undo the first when only the reply was lost.
             Err(error) if command == Command::Toggle => Err(io::Error::other(format!(
@@ -134,9 +134,9 @@ impl Endpoint {
         }
     }
 
-    fn exchange(mut stream: UnixStream, command: Command) -> io::Result<()> {
-        stream.set_read_timeout(Some(IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    fn exchange(mut stream: UnixStream, command: Command, timeout: Duration) -> io::Result<()> {
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
         stream.write_all(&[command as u8])?;
         if read_byte(&stream)? == 1 {
             Ok(())
@@ -159,6 +159,7 @@ impl Endpoint {
             listener,
             socket: self.socket,
             _lock: lock,
+            io_timeout: millis(self.dev.ipc_io_timeout_ms),
         })
     }
 }
@@ -169,8 +170,11 @@ fn read_byte(mut stream: &UnixStream) -> io::Result<u8> {
     Ok(byte[0])
 }
 
-fn wait_until_ready<T>(mut check: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
+fn wait_until_ready<T>(
+    dev: Dev,
+    mut check: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<T> {
+    let deadline = Instant::now() + millis(dev.ipc_startup_timeout_ms);
     loop {
         if let Some(result) = check()? {
             return Ok(result);
@@ -181,7 +185,9 @@ fn wait_until_ready<T>(mut check: impl FnMut() -> io::Result<Option<T>>) -> io::
                 "The clipboard manager did not respond",
             ));
         }
-        thread::sleep(RETRY_DELAY);
+        thread::sleep(
+            millis(dev.ipc_retry_delay_ms).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
 }
 
@@ -189,6 +195,7 @@ pub struct Server {
     listener: UnixListener,
     socket: PathBuf,
     _lock: File,
+    io_timeout: Duration,
 }
 
 impl Server {
@@ -197,6 +204,7 @@ impl Server {
         mut dispatch: impl FnMut(Command, Reply) + Send + 'static,
     ) -> io::Result<()> {
         let listener = self.listener.try_clone()?;
+        let timeout = self.io_timeout;
         thread::Builder::new()
             .name("clipboard-ipc".into())
             .spawn(move || {
@@ -209,7 +217,7 @@ impl Server {
                             break;
                         }
                     };
-                    if stream.set_read_timeout(Some(IO_TIMEOUT)).is_ok()
+                    if stream.set_read_timeout(Some(timeout)).is_ok()
                         && let Ok(byte) = read_byte(&stream)
                         && let Some(command) = Command::decode(byte)
                     {
@@ -259,8 +267,8 @@ mod tests {
         let runtime = env::temp_dir().join(format!("clipboard-ipc-test-{}", std::process::id()));
         fs::create_dir(&runtime).unwrap();
         let display = runtime.join("wayland-0");
-        let endpoint = Endpoint::new(&runtime, &display).unwrap();
-        let second = Endpoint::new(&runtime, &display).unwrap();
+        let endpoint = Endpoint::new(&runtime, &display, Dev::default()).unwrap();
+        let second = Endpoint::new(&runtime, &display, Dev::default()).unwrap();
         let lock = endpoint.try_lock().unwrap().unwrap();
         assert!(second.try_lock().unwrap().is_none());
         drop(UnixListener::bind(&endpoint.socket).unwrap());
@@ -275,7 +283,7 @@ mod tests {
         Reply(stream).send(true);
         assert!(client.join().unwrap().is_none());
 
-        let second = Endpoint::new(&runtime, &display).unwrap();
+        let second = Endpoint::new(&runtime, &display, Dev::default()).unwrap();
         let client = thread::spawn(move || second.route(Command::Toggle).unwrap_err());
         let (stream, _) = server.listener.accept().unwrap();
         assert_eq!(
@@ -295,7 +303,7 @@ mod tests {
         drop(server);
         assert!(!socket.exists());
         assert!(
-            Endpoint::new(&runtime, &display)
+            Endpoint::new(&runtime, &display, Dev::default())
                 .unwrap()
                 .try_lock()
                 .unwrap()

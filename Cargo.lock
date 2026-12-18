@@ -576,6 +576,7 @@ dependencies = [
  "slint",
  "slint-build",
  "tempfile",
+ "toml",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",

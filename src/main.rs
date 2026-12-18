@@ -5,12 +5,14 @@ use std::os::unix::process::CommandExt;
 use std::process::{self, ExitCode, Stdio};
 
 mod clipboard;
+mod config;
 mod history;
 mod ipc;
 mod storage;
 mod tray;
 mod ui;
 
+use config::Config;
 use ipc::{Command, Endpoint};
 
 const USAGE: &str = "Usage: clipboard-manager [show|toggle|daemon|hide|quit]";
@@ -41,10 +43,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         _ => return Err(USAGE.into()),
     };
 
-    let endpoint = Endpoint::from_environment()?;
+    let config = Config::load();
+    let endpoint = Endpoint::from_environment(config.dev)?;
     let Some(command) = command else {
         if let Some(lock) = endpoint.try_lock()? {
-            ui::run(endpoint.listen(lock)?, false)?;
+            ui::run(endpoint.listen(lock)?, false, config)?;
         }
         return Ok(());
     };
@@ -52,7 +55,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     match command {
-        Command::Show | Command::Toggle => ui::run(endpoint.listen(lock)?, true)?,
+        Command::Show | Command::Toggle => ui::run(endpoint.listen(lock)?, true, config)?,
         Command::Daemon => {
             drop(lock);
             start_daemon(&endpoint)?;

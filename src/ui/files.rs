@@ -7,7 +7,8 @@ use rustix::fs::{Mode, OFlags, open};
 use slint::SharedString;
 
 use crate::clipboard::files::accessible_metadata;
-use crate::storage::{MAX_DECODE_BYTES, MAX_PNG_BYTES, limited_reader};
+use crate::config::Dev;
+use crate::storage::limited_reader;
 
 use super::pictures::{Pixels, pixel_buffer};
 use super::{FilePreviewField, FilePreviewIcon};
@@ -17,9 +18,9 @@ pub(super) struct Details {
     pub thumbnail: Option<Pixels>,
 }
 
-pub(super) fn load(paths: &[PathBuf], current: impl Fn() -> bool) -> Details {
+pub(super) fn load(paths: &[PathBuf], dev: Dev, current: impl Fn() -> bool) -> Details {
     if let [path] = paths {
-        return single(path);
+        return single(path, dev);
     }
 
     let fields = std::iter::once(field(format!("Группа файлов ({})", paths.len()), ""))
@@ -70,7 +71,7 @@ fn group_item(path: &Path) -> FilePreviewField {
     }
 }
 
-fn single(path: &Path) -> Details {
+fn single(path: &Path, dev: Dev) -> Details {
     let metadata = accessible_metadata(path).ok();
     let kind = match &metadata {
         Some(metadata) => field("Тип", file_kind(path, metadata)),
@@ -89,7 +90,7 @@ fn single(path: &Path) -> Details {
     .into_iter()
     .flatten()
     .collect();
-    let thumbnail = file_size.and_then(|size| load_thumbnail(path, size));
+    let thumbnail = file_size.and_then(|size| load_thumbnail(path, size, dev));
     Details { fields, thumbnail }
 }
 
@@ -136,8 +137,9 @@ fn format_size(size: u64) -> String {
     format!("{size} Б")
 }
 
-fn load_thumbnail(path: &Path, bytes: u64) -> Option<Pixels> {
-    if bytes > MAX_PNG_BYTES as u64 {
+fn load_thumbnail(path: &Path, bytes: u64, dev: Dev) -> Option<Pixels> {
+    let max_file_bytes = dev.max_png_bytes() as u64;
+    if bytes > max_file_bytes {
         return None;
     }
     // The path can change after the metadata check, including becoming a FIFO.
@@ -149,18 +151,27 @@ fn load_thumbnail(path: &Path, bytes: u64) -> Option<Pixels> {
     .ok()?;
     let file = File::from(fd);
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_PNG_BYTES as u64 {
+    if !metadata.is_file() || metadata.len() > max_file_bytes {
         return None;
     }
     let reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .ok()?;
-    let decoder = limited_reader(reader).into_decoder().ok()?;
-    if decoder.total_bytes() > MAX_DECODE_BYTES {
+    let decoder = limited_reader(reader, dev.max_decode_bytes())
+        .into_decoder()
+        .ok()?;
+    if decoder.total_bytes() > dev.max_decode_bytes() {
         return None;
     }
     let image = DynamicImage::from_decoder(decoder).ok()?;
-    Some(pixel_buffer(image.thumbnail(320, 180).into_rgba8()))
+    Some(pixel_buffer(
+        image
+            .thumbnail(
+                dev.file_thumbnail_width.into(),
+                dev.file_thumbnail_height.into(),
+            )
+            .into_rgba8(),
+    ))
 }
 
 #[cfg(test)]
@@ -174,7 +185,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("Фото.jpg");
         image::RgbImage::new(480, 240).save(&path).unwrap();
-        let preview = load(std::slice::from_ref(&path), || true);
+        let preview = load(std::slice::from_ref(&path), Dev::default(), || true);
         assert_eq!(preview.fields[0].value, "Фото.jpg");
         assert_eq!(preview.fields[1].value, "Файл JPG");
         assert_eq!(
@@ -186,7 +197,7 @@ mod tests {
         assert_eq!((pixels.width(), pixels.height()), (320, 160));
 
         fs::remove_file(&path).unwrap();
-        let missing = load(&[path], || true);
+        let missing = load(&[path], Dev::default(), || true);
         assert_eq!(missing.fields[1].label, "Файл недоступен");
         assert!(missing.thumbnail.is_none());
     }
@@ -199,7 +210,7 @@ mod tests {
         let missing = directory.path().join("ушёл");
         fs::create_dir(&folder).unwrap();
         File::create(&video).unwrap().set_len(10 << 30).unwrap();
-        let preview = load(&[video.clone(), folder, missing], || true);
+        let preview = load(&[video.clone(), folder, missing], Dev::default(), || true);
         assert_eq!(preview.fields[0].label, "Группа файлов (3)");
         assert_eq!(preview.fields[0].icon, FilePreviewIcon::None);
         assert_eq!(preview.fields[1].label, "видео.mkv");
@@ -208,7 +219,7 @@ mod tests {
         assert_eq!(preview.fields[2].icon, FilePreviewIcon::Folder);
         assert!(preview.fields[2].value.is_empty());
         assert_eq!(preview.fields[3].value, "Файл недоступен");
-        let preview = load(&[video], || true);
+        let preview = load(&[video], Dev::default(), || true);
         assert_eq!(preview.fields[2].value, "10 ГиБ");
         assert!(preview.thumbnail.is_none());
     }
@@ -228,7 +239,7 @@ mod tests {
             File::create(&path).unwrap();
             path
         });
-        let preview = load(&paths, || true);
+        let preview = load(&paths, Dev::default(), || true);
         for (row, (name, icon)) in preview.fields[1..].iter().zip(samples) {
             assert_eq!(row.label, name);
             assert_eq!(row.icon, icon);

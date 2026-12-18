@@ -10,29 +10,31 @@ use std::thread;
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, RgbaImage, imageops};
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
+use crate::config::Dev;
 use crate::history::{Content, Entry, History};
 use crate::storage::{limited_reader, read_png};
 
 use super::{ClipboardWindow, HistoryThumbnail, ThumbnailStrip};
 
-const THUMBNAIL_SIZE: u32 = 64;
-const THUMBNAIL_CAPACITY: usize = 64;
 pub(super) type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
-pub(super) fn load_png(path: &Path) -> Result<DynamicImage, Box<dyn Error>> {
-    let reader = ImageReader::with_format(Cursor::new(read_png(path)?), ImageFormat::Png);
-    Ok(limited_reader(reader).decode()?)
+pub(super) fn load_png(path: &Path, dev: Dev) -> Result<DynamicImage, Box<dyn Error>> {
+    let reader = ImageReader::with_format(
+        Cursor::new(read_png(path, dev.max_png_bytes())?),
+        ImageFormat::Png,
+    );
+    Ok(limited_reader(reader, dev.max_decode_bytes()).decode()?)
 }
 
 pub(super) fn pixel_buffer(image: RgbaImage) -> Pixels {
     Pixels::clone_from_slice(image.as_raw(), image.width(), image.height())
 }
 
-fn thumbnail(image: &DynamicImage) -> Pixels {
+fn thumbnail(image: &DynamicImage, max_size: u32) -> Pixels {
     let (width, height) = (image.width(), image.height());
     let side = width.min(height);
     let square = image.view((width - side) / 2, (height - side) / 2, side, side);
-    let size = side.min(THUMBNAIL_SIZE);
+    let size = side.min(max_size);
     pixel_buffer(imageops::thumbnail(&*square, size, size))
 }
 
@@ -46,22 +48,31 @@ pub(super) struct ThumbnailReady {
     pixels: Option<Pixels>,
 }
 
-#[derive(Default)]
-struct ThumbnailCache(VecDeque<(i64, Image)>);
+struct ThumbnailCache {
+    entries: VecDeque<(i64, Image)>,
+    capacity: usize,
+}
 
 impl ThumbnailCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            capacity,
+        }
+    }
+
     fn get(&mut self, id: i64) -> Option<Image> {
-        let index = self.0.iter().position(|(key, _)| *key == id)?;
-        let (_, image) = self.0.remove(index)?;
-        self.0.push_back((id, image.clone()));
+        let index = self.entries.iter().position(|(key, _)| *key == id)?;
+        let (_, image) = self.entries.remove(index)?;
+        self.entries.push_back((id, image.clone()));
         Some(image)
     }
 
     fn insert(&mut self, id: i64, image: Image) {
-        if self.0.len() == THUMBNAIL_CAPACITY {
-            self.0.pop_front();
+        if self.entries.len() == self.capacity {
+            self.entries.pop_front();
         }
-        self.0.push_back((id, image));
+        self.entries.push_back((id, image));
     }
 }
 
@@ -72,18 +83,23 @@ pub(super) struct Thumbnails {
 }
 
 impl Thumbnails {
-    pub(super) fn start(notify: impl Fn(ThumbnailReady) + Send + 'static) -> io::Result<Self> {
+    pub(super) fn start(
+        dev: Dev,
+        notify: impl Fn(ThumbnailReady) + Send + 'static,
+    ) -> io::Result<Self> {
         let (requests, receiver) = mpsc::channel::<ThumbnailRequest>();
         thread::Builder::new()
             .name("clipboard-thumbnails".into())
             .spawn(move || {
                 for ThumbnailRequest { id, path } in receiver {
-                    let pixels = load_png(&path).ok().map(|image| thumbnail(&image));
+                    let pixels = load_png(&path, dev)
+                        .ok()
+                        .map(|image| thumbnail(&image, dev.thumbnail_size.into()));
                     notify(ThumbnailReady { id, pixels });
                 }
             })?;
         Ok(Self {
-            cache: RefCell::default(),
+            cache: RefCell::new(ThumbnailCache::new(dev.thumbnail_cache_entries)),
             loading: Cell::new(false),
             requests,
         })
@@ -141,7 +157,7 @@ mod tests {
     fn failed_thumbnail_request_leaves_loading_clear() {
         let (requests, receiver) = mpsc::channel();
         let thumbnails = Thumbnails {
-            cache: RefCell::default(),
+            cache: RefCell::new(ThumbnailCache::new(Dev::default().thumbnail_cache_entries)),
             loading: Cell::new(false),
             requests,
         };
@@ -167,11 +183,9 @@ mod tests {
                 [255, 0, 0, 255].into()
             }
         });
-        let preview = thumbnail(&DynamicImage::ImageRgba8(image));
-        assert_eq!(
-            (preview.width(), preview.height()),
-            (THUMBNAIL_SIZE, THUMBNAIL_SIZE)
-        );
+        let size = u32::from(Dev::default().thumbnail_size);
+        let preview = thumbnail(&DynamicImage::ImageRgba8(image), size);
+        assert_eq!((preview.width(), preview.height()), (size, size));
         assert!(
             preview
                 .as_bytes()
@@ -182,14 +196,15 @@ mod tests {
 
     #[test]
     fn cache_keeps_recently_viewed_thumbnails_within_capacity() {
-        let mut cache = ThumbnailCache::default();
-        for id in 0..THUMBNAIL_CAPACITY as i64 {
+        let capacity = 3;
+        let mut cache = ThumbnailCache::new(capacity);
+        for id in 0..capacity as i64 {
             cache.insert(id, Image::default());
         }
         assert!(cache.get(0).is_some());
-        cache.insert(THUMBNAIL_CAPACITY as i64, Image::default());
+        cache.insert(capacity as i64, Image::default());
         assert!(cache.get(0).is_some());
         assert!(cache.get(1).is_none());
-        assert_eq!(cache.0.len(), THUMBNAIL_CAPACITY);
+        assert_eq!(cache.entries.len(), capacity);
     }
 }

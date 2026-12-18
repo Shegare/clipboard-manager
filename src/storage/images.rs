@@ -8,36 +8,40 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 
 use super::StorageResult;
 
-pub const MAX_PNG_BYTES: usize = 100 * 1024 * 1024;
-pub const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-fn decode_limits() -> image::Limits {
+fn decode_limits(max_bytes: u64) -> image::Limits {
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_alloc = Some(max_bytes);
     limits
 }
 
-pub fn limited_reader<R: io::BufRead + io::Seek>(mut reader: ImageReader<R>) -> ImageReader<R> {
-    reader.limits(decode_limits());
+pub fn limited_reader<R: io::BufRead + io::Seek>(
+    mut reader: ImageReader<R>,
+    max_bytes: u64,
+) -> ImageReader<R> {
+    reader.limits(decode_limits(max_bytes));
     reader
 }
 
-pub fn read_png(path: &Path) -> io::Result<Vec<u8>> {
+pub fn read_png(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
-        .take((MAX_PNG_BYTES + 1) as u64)
+        .take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_PNG_BYTES || !bytes.starts_with(PNG_SIGNATURE) {
+    if bytes.len() > max_bytes || !bytes.starts_with(PNG_SIGNATURE) {
         return Err(io::Error::other("Invalid stored PNG"));
     }
     Ok(bytes)
 }
 
-pub(super) fn pixels(input: impl io::BufRead + io::Seek) -> StorageResult<DynamicImage> {
-    let decoder = PngDecoder::with_limits(input, decode_limits())?;
+pub(super) fn pixels(
+    input: impl io::BufRead + io::Seek,
+    max_bytes: u64,
+) -> StorageResult<DynamicImage> {
+    let decoder = PngDecoder::with_limits(input, decode_limits(max_bytes))?;
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_DECODE_BYTES / 8 {
+    if u64::from(width) * u64::from(height) > max_bytes / 8 {
         return Err(io::Error::other("PNG requires too much decoded memory").into());
     }
     // Compare RGBA samples across encoding choices without discarding 16-bit precision.
@@ -64,11 +68,11 @@ impl Images {
         self.0.join(format!("{id}.png"))
     }
 
-    pub(super) fn matches(&self, id: i64, image: &DynamicImage) -> bool {
+    pub(super) fn matches(&self, id: i64, image: &DynamicImage, max_bytes: u64) -> bool {
         match File::open(self.path(id))
             .map(BufReader::new)
             .map_err(Into::into)
-            .and_then(pixels)
+            .and_then(|reader| pixels(reader, max_bytes))
         {
             Ok(stored) => {
                 stored.width() == image.width()

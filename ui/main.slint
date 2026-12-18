@@ -1,5 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+export { Theme }
 
 component Caption inherits Text {
     color: Theme.muted;
@@ -216,7 +217,7 @@ component HistoryRow inherits Rectangle {
     opacity: dragged ? 0.55 : 1;
     border-radius: Theme.row-corner;
     border-width: recent ? 0px : 1px;
-    border-color: selected ? Theme.border : transparent;
+    border-color: selected ? Theme.accent : transparent;
     background: recent ? transparent : selected ? Theme.selected : pointer.has-hover ? Theme.surface : transparent;
 
     kind := Rectangle {
@@ -335,11 +336,25 @@ export component ClipboardWindow inherits Window {
     in property <HistoryItem> recent-entry;
     in property <bool> has-recent;
     in property <bool> recent-selected;
-    private property <bool> stacked: panels.width <= 480px;
+    private property <bool> stacked: panels.width <= root.stacked-at-width;
     in property <bool> preview-visible: true;
     private property <bool> show-divider: root.preview-visible && !root.stacked;
-    private property <bool> show-times: panels.width > 315px;
-    private property <float> history-share: 0.48;
+    private property <bool> show-times: panels.width > root.hide-time-at-width;
+    in property <float> initial-history-share;
+    in property <float> min-history-share;
+    in property <float> max-history-share;
+    in property <float> stacked-history-share;
+    in property <float> panel-resize-step;
+    in property <int> window-resize-step;
+    in property <length> stacked-at-width;
+    in property <length> hide-time-at-width;
+    in property <length> zoom-wheel-step;
+    in property <float> zoom-step-factor;
+    in property <int> zoom-max-steps;
+    in property <float> zoom-out-limit;
+    in property <float> zoom-in-limit;
+    in property <int> summary-chars;
+    private property <float> history-share: root.initial-history-share;
     in property <[string]> preview-blocks;
     in property <[FilePreviewField]> file-fields;
     in property <image> file-thumbnail;
@@ -372,8 +387,12 @@ export component ClipboardWindow inherits Window {
         : -1;
     callback activate(int);
     callback navigate(int);
-    out property <int> initial-width: 720;
-    out property <int> initial-height: 440;
+    in property <int> initial-width;
+    in property <int> initial-height;
+    in property <int> configured-min-width;
+    in property <int> configured-min-height;
+    in property <int> configured-max-width;
+    in property <int> configured-max-height;
     in property <int> window-min-width;
     in property <int> window-min-height;
     in property <int> window-max-width;
@@ -407,7 +426,7 @@ export component ClipboardWindow inherits Window {
     public function reset-view() {
         root.cancel-reorder();
         root.reset-history-scroll();
-        root.history-share = 0.48;
+        root.history-share = root.initial-history-share;
         search.focus();
     }
 
@@ -568,8 +587,9 @@ export component ClipboardWindow inherits Window {
         if (delta == 0px || current <= 0) {
             return;
         }
-        let steps = clamp(delta / 40px, -3, 3);
-        let next = clamp(current * pow(1.2, steps), min(root.fit-scale, 1) / 4, max(root.fit-scale, 1) * 8);
+        let steps = clamp(delta / root.zoom-wheel-step, -root.zoom-max-steps, root.zoom-max-steps);
+        let next = clamp(current * pow(root.zoom-step-factor, steps),
+            min(root.fit-scale, 1) / root.zoom-out-limit, max(root.fit-scale, 1) * root.zoom-in-limit);
         if (next != current) {
             let image-x = clamp((x - picture.x) / picture.width, 0, 1);
             let image-y = clamp((y - picture.y) / picture.height, 0, 1);
@@ -591,7 +611,7 @@ export component ClipboardWindow inherits Window {
 
     title: "Менеджер буфера обмена";
     no-frame: true;
-    resize-border-width: 9px;
+    resize-border-width: Theme.resize-border-width;
     preferred-width: root.initial-width * 1px;
     preferred-height: root.initial-height * 1px;
     min-width: root.window-min-width * 1px;
@@ -743,10 +763,10 @@ export component ClipboardWindow inherits Window {
             }
 
             panels := Rectangle {
-                private property <length> stacked-gap: 8px;
+                private property <length> stacked-gap: Theme.stacked-gap;
                 private property <length> horizontal-space: max(0px, self.width - Theme.panel-gap);
                 private property <length> split-width: round(self.horizontal-space * root.history-share / 1px) * 1px;
-                private property <length> history-height: max(0px, self.height - self.stacked-gap) * 0.63;
+                private property <length> history-height: max(0px, self.height - self.stacked-gap) * root.stacked-history-share;
                 vertical-stretch: 1;
 
                 history-panel := VerticalLayout {
@@ -757,7 +777,7 @@ export component ClipboardWindow inherits Window {
                     spacing: 8px;
 
                     if root.has-recent: Rectangle {
-                        height: 62px;
+                        height: Theme.recent-height;
                         vertical-stretch: 0;
                         border-radius: Theme.row-corner;
                         border-width: 1px;
@@ -884,7 +904,7 @@ export component ClipboardWindow inherits Window {
                             }
                         }
                         Timer {
-                            interval: 16ms;
+                            interval: Theme.drag-interval;
                             running: root.dragging && root.pointer-near-history()
                                 && (drag-grip.mouse-y < Theme.drag-edge
                                     || drag-grip.mouse-y > history.visible-height - Theme.drag-edge);
@@ -908,7 +928,7 @@ export component ClipboardWindow inherits Window {
                     label: "Ширина списка и предпросмотра";
                     active: split-pointer.has-hover || split-pointer.pressed;
                     adjust(direction) => {
-                        root.history-share = clamp(root.history-share + direction * 0.04, 0.28, 0.72);
+                        root.history-share = clamp(root.history-share + direction * root.panel-resize-step, root.min-history-share, root.max-history-share);
                     }
                     other-key(event) => { return root.resize-handle-key(event); }
 
@@ -926,7 +946,7 @@ export component ClipboardWindow inherits Window {
                         moved => {
                             if (self.pressed && panels.horizontal-space > 0px) {
                                 let distance = divider.x + self.mouse-x - self.press-x;
-                                root.history-share = clamp(self.press-share + distance / panels.horizontal-space, 0.28, 0.72);
+                                root.history-share = clamp(self.press-share + distance / panels.horizontal-space, root.min-history-share, root.max-history-share);
                             }
                         }
                     }
@@ -947,11 +967,11 @@ export component ClipboardWindow inherits Window {
                     accessible-label: "Предпросмотр";
 
                     VerticalLayout {
-                        padding: 14px;
+                        padding: Theme.preview-padding;
                         spacing: 10px;
 
                         if root.has-picture: Rectangle {
-                            private property <bool> compact: self.width < 230px;
+                            private property <bool> compact: self.width < Theme.preview-compact-at-width;
                             height: self.compact ? 48px : 26px;
                             vertical-stretch: 0;
 
@@ -1128,26 +1148,26 @@ export component ClipboardWindow inherits Window {
     }
 
     width-handle := ResizeHandle {
-        width: 9px;
-        height: 40px;
+        width: Theme.resize-border-width;
+        height: Theme.resize-handle-length;
         x: root.width - self.width;
         y: (root.height - self.height) / 2;
         vertical: true;
         label: "Ширина окна";
         adjust(direction) => {
-            root.resize-window(round(root.width / 1px) + 24 * direction, round(root.height / 1px));
+            root.resize-window(round(root.width / 1px) + root.window-resize-step * direction, round(root.height / 1px));
         }
         other-key(event) => { return root.resize-handle-key(event); }
     }
 
     height-handle := ResizeHandle {
-        width: 40px;
-        height: 9px;
+        width: Theme.resize-handle-length;
+        height: Theme.resize-border-width;
         x: (root.width - self.width) / 2;
         y: root.height - self.height;
         label: "Высота окна";
         adjust(direction) => {
-            root.resize-window(round(root.width / 1px), round(root.height / 1px) + 24 * direction);
+            root.resize-window(round(root.width / 1px), round(root.height / 1px) + root.window-resize-step * direction);
         }
         other-key(event) => { return root.resize-handle-key(event); }
     }
@@ -1176,7 +1196,7 @@ export component ClipboardWindow inherits Window {
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: min(390px, parent.width - 2 * Theme.panel-padding);
+            width: min(Theme.confirmation-width, parent.width - 2 * Theme.panel-padding);
             height: confirmation.preferred-height;
             border-radius: Theme.corner;
             border-width: 1px;

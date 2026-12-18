@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use calloop::channel::{self, Channel, Sender};
 use calloop::generic::Generic;
@@ -35,15 +35,14 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
+use crate::config::{Dev, millis};
 use crate::history::Content;
-use crate::storage::{MAX_PNG_BYTES, MAX_TEXT_BYTES, read_png};
+use crate::storage::read_png;
 
 use self::paste::{Attempt, Focus, Keyboard};
 
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 const PNG_MIME: &str = "image/png";
-const MAX_PENDING_READS: usize = 16;
-const READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub enum Event {
     Captured {
@@ -98,13 +97,13 @@ enum WaylandSync {
     },
 }
 
-pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<Command>> {
+pub fn start(dev: Dev, notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<Command>> {
     let (sender, commands) = channel::channel();
     thread::Builder::new()
         .name("wayland-clipboard".into())
         .spawn(move || {
             let notify: Rc<dyn Fn(Event)> = Rc::new(notify);
-            if let Err(error) = run(commands, notify.clone()) {
+            if let Err(error) = run(commands, dev, notify.clone()) {
                 eprintln!("clipboard-manager: Clipboard monitoring failed: {error}");
                 notify(Event::Unavailable(Failure::Monitoring));
             }
@@ -112,7 +111,11 @@ pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Sender<Comma
     Ok(sender)
 }
 
-fn run(commands: Channel<Command>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<dyn Error>> {
+fn run(
+    commands: Channel<Command>,
+    dev: Dev,
+    notify: Rc<dyn Fn(Event)>,
+) -> Result<(), Box<dyn Error>> {
     let connection = match Connection::connect_to_env() {
         Ok(connection) => connection,
         Err(error) => {
@@ -155,7 +158,7 @@ fn run(commands: Channel<Command>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<
         channel::Event::Msg(Command::Copy(copy)) => {
             let payload = match copy.content {
                 Content::Text(text) => Payload::Text(text),
-                Content::Image(path) => match read_png(&path) {
+                Content::Image(path) => match read_png(&path, state.dev.max_png_bytes()) {
                     Ok(bytes) => Payload::Png(Arc::new(bytes)),
                     Err(error) => {
                         eprintln!("clipboard-manager: Failed to read a stored image: {error}");
@@ -197,6 +200,7 @@ fn run(commands: Channel<Command>, notify: Rc<dyn Fn(Event)>) -> Result<(), Box<
         generation: 0,
         receiving_initial_selection: true,
         captures: VecDeque::new(),
+        dev,
         backup: None,
         selection_empty: false,
         stopped: false,
@@ -245,6 +249,7 @@ struct State {
     generation: u64,
     receiving_initial_selection: bool,
     captures: VecDeque<Capture>,
+    dev: Dev,
     backup: Option<Payload>,
     selection_empty: bool,
     stopped: bool,
@@ -289,7 +294,7 @@ impl State {
                 };
                 match keyboard.paste(&attempt, &state.queue_handle) {
                     Ok(Focus::Restoring) => {
-                        return TimeoutAction::ToDuration(Duration::from_millis(8));
+                        return TimeoutAction::ToDuration(millis(state.dev.paste_retry_delay_ms));
                     }
                     Ok(Focus::Changed) => {
                         eprintln!(
@@ -325,7 +330,7 @@ impl State {
             return;
         };
 
-        if self.captures.len() == MAX_PENDING_READS
+        if self.captures.len() == self.dev.max_pending_reads
             && let Some(capture) = self.captures.pop_front()
         {
             self.deliver(capture);
@@ -335,7 +340,7 @@ impl State {
             self.captures.push_back(Capture {
                 generation: self.generation,
                 initial: self.receiving_initial_selection,
-                deadline: Instant::now() + READ_TIMEOUT,
+                deadline: Instant::now() + millis(self.dev.read_timeout_ms),
                 primary: ReadTransfer {
                     token: Some(primary),
                     result: None,
@@ -360,9 +365,9 @@ impl State {
         let is_png = mime.eq_ignore_ascii_case(PNG_MIME);
         let receive_mime = mime.clone();
         let max_bytes = if is_png {
-            MAX_PNG_BYTES
+            self.dev.max_png_bytes()
         } else {
-            MAX_TEXT_BYTES
+            self.dev.max_text_bytes()
         };
         let mut bytes = Vec::new();
         let transfer = self
