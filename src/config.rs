@@ -115,6 +115,8 @@ pub struct Layout {
     pub row_gap: u16,
     pub grip_width: u16,
     pub scrollbar_gutter: u16,
+    pub scrollbar_vertical_padding: u16,
+    pub scrollbar_thumb_vertical_padding: u16,
     pub drag_threshold: u16,
     pub drag_edge: u16,
     pub drag_scroll_step: u16,

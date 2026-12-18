@@ -1,4 +1,4 @@
-import { ListView } from "std-widgets.slint";
+import { ListView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 export { Theme }
 
@@ -6,6 +6,77 @@ component Caption inherits Text {
     color: Theme.muted;
     font-size: Theme.caption-size;
     font-weight: 600;
+}
+
+component HistoryScrollBar inherits TouchArea {
+    in property <length> viewport-height;
+    in property <length> vertical-padding;
+    in property <length> thumb-vertical-padding;
+    in property <length> content-height;
+    in-out property <length> content-y;
+
+    private property <length> scroll-range: max(0px, root.content-height - root.viewport-height);
+    private property <length> thumb-inset: min(root.thumb-vertical-padding, root.height / 4);
+    private property <length> thumb-area-height: root.height - 2 * root.thumb-inset;
+    private property <length> thumb-travel: root.thumb-area-height - thumb.height;
+    private property <length> grab-offset;
+    private property <bool> active: root.has-hover || root.pressed;
+
+    y: root.vertical-padding;
+    height: max(0px, root.viewport-height - 2 * root.vertical-padding);
+    visible: root.scroll-range > 0px && root.width > 0px && root.height > 0px;
+
+    track := Rectangle {
+        x: (parent.width - self.width) / 2;
+        width: min(parent.width, 14px);
+        height: parent.height;
+        border-radius: self.width / 2;
+        background: Palette.alternate-background;
+        opacity: root.active ? 1 : 0;
+        animate opacity { duration: 150ms; easing: ease-out; }
+    }
+
+    thumb := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: root.thumb-inset + (root.scroll-range > 0px
+            ? root.thumb-travel * clamp(-root.content-y / root.scroll-range, 0, 1) : 0px);
+        width: min(track.width, root.active ? 6px : 2px);
+        height: min(root.thumb-area-height, max(16px,
+            root.thumb-area-height * (root.viewport-height / max(root.content-height, 1px))));
+        border-radius: self.width / 2;
+        background: Palette.border;
+        animate width { duration: 150ms; easing: ease-out; }
+    }
+
+    function drag-thumb() {
+        if (root.thumb-travel > 0px) {
+            root.content-y = -root.scroll-range
+                * clamp((root.mouse-y - root.thumb-inset - root.grab-offset) / root.thumb-travel, 0, 1);
+        }
+    }
+
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+            if (root.mouse-y >= thumb.y && root.mouse-y < thumb.y + thumb.height) {
+                root.grab-offset = root.mouse-y - thumb.y;
+            } else {
+                root.grab-offset = thumb.height / 2;
+                root.drag-thumb();
+            }
+        }
+    }
+    moved => {
+        if (root.pressed) {
+            root.drag-thumb();
+        }
+    }
+    scroll-event(event) => {
+        if (event.delta-y == 0px) {
+            return reject;
+        }
+        root.content-y = clamp(root.content-y + event.delta-y, -root.scroll-range, 0px);
+        return accept;
+    }
 }
 
 export struct HistoryItem {
@@ -835,9 +906,11 @@ export component ClipboardWindow inherits Window {
                         }
                         history := ListView {
                             horizontal-scrollbar-policy: always-off;
+                            vertical-scrollbar-policy: always-off;
                             for item[index] in root.entries: Rectangle {
                                 height: Theme.item-height;
                                 HistoryRow {
+                                    x: Theme.scrollbar-gutter;
                                     height: parent.height - Theme.row-gap;
                                     width: max(0px, history.visible-width - Theme.scrollbar-gutter);
                                     y: 0px;
@@ -855,10 +928,19 @@ export component ClipboardWindow inherits Window {
                                 }
                             }
                         }
+                        HistoryScrollBar {
+                            x: 0px;
+                            width: min(Theme.scrollbar-gutter, history.visible-width);
+                            viewport-height: history.visible-height;
+                            vertical-padding: Theme.scrollbar-vertical-padding;
+                            thumb-vertical-padding: Theme.scrollbar-thumb-vertical-padding;
+                            content-height: history.content-height;
+                            content-y <=> history.content-y;
+                        }
                         Rectangle {
                             visible: root.drop-gap >= 0 && root.drop-gap != root.drag-source
                                 && root.drop-gap != root.drag-source + 1;
-                            x: 4px;
+                            x: Theme.scrollbar-gutter + 4px;
                             y: clamp(history.content-y + root.drop-gap * Theme.item-height,
                                 0px, max(0px, history.visible-height - self.height));
                             width: max(0px, history.visible-width - Theme.scrollbar-gutter - 8px);
@@ -868,8 +950,8 @@ export component ClipboardWindow inherits Window {
                         }
                         // Keep the pointer grab on the viewport when the source row scrolls away.
                         drag-grip := TouchArea {
-                            x: max(0px, history.visible-width - Theme.scrollbar-gutter - self.width);
-                            width: Theme.grip-width;
+                            x: history.visible-width - self.width;
+                            width: min(Theme.grip-width, max(0px, history.visible-width - Theme.scrollbar-gutter));
                             height: history.visible-height;
                             enabled: root.entries.length > 1;
                             mouse-cursor: root.dragging ? MouseCursor.grabbing

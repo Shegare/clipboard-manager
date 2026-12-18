@@ -541,6 +541,8 @@ fn apply_config(window: &ClipboardWindow, config: &Config) {
     theme.set_row_gap(layout.row_gap.into());
     theme.set_grip_width(layout.grip_width.into());
     theme.set_scrollbar_gutter(layout.scrollbar_gutter.into());
+    theme.set_scrollbar_vertical_padding(layout.scrollbar_vertical_padding.into());
+    theme.set_scrollbar_thumb_vertical_padding(layout.scrollbar_thumb_vertical_padding.into());
     theme.set_drag_threshold(layout.drag_threshold.into());
     theme.set_drag_edge(layout.drag_edge.into());
     theme.set_drag_scroll_step(layout.drag_scroll_step.into());
