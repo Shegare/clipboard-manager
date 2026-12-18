@@ -9,10 +9,9 @@ use std::thread;
 
 use slint::{Image, SharedString, VecModel};
 
-use crate::clipboard::files;
 use crate::history::{Content, Entry};
 
-use super::{ClipboardWindow, pictures};
+use super::{ClipboardWindow, files, pictures};
 
 const BLOCK_BYTES: usize = 2048;
 
@@ -29,8 +28,8 @@ pub(super) struct Ready {
 enum Rendered {
     Text(Vec<SharedString>),
     Image(pictures::Pixels),
+    Files(files::Details),
     ImageUnavailable,
-    FileUnavailable,
 }
 
 pub(super) struct Preview {
@@ -61,17 +60,9 @@ impl Preview {
                                 .collect(),
                         ),
                         Content::Image(path) => load_image(path),
-                        Content::Files(paths) => {
-                            if files::check_access(&paths).is_err() {
-                                Rendered::FileUnavailable
-                            } else {
-                                let title = match paths.as_ref() {
-                                    [path] => SharedString::from(path.to_string_lossy().as_ref()),
-                                    group => format!("Группа файлов ({})", group.len()).into(),
-                                };
-                                Rendered::Text(vec![title])
-                            }
-                        }
+                        Content::Files(paths) => Rendered::Files(files::load(&paths, || {
+                            request.generation == current.load(Ordering::Relaxed)
+                        })),
                     };
                     if request.generation == current.load(Ordering::Relaxed) {
                         notify(Ready {
@@ -100,6 +91,8 @@ impl Preview {
 
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         window.set_preview_blocks(Default::default());
+        window.set_file_fields(Default::default());
+        window.set_file_thumbnail(Image::default());
         window.set_preview_status(SharedString::default());
         window.set_preview_image(Image::default());
         window.invoke_reset_preview();
@@ -139,10 +132,15 @@ impl Preview {
                 window.set_preview_blocks(Rc::new(VecModel::from(blocks)).into())
             }
             Rendered::Image(pixels) => window.set_preview_image(Image::from_rgba8(pixels)),
+            Rendered::Files(details) => {
+                window.set_file_fields(Rc::new(VecModel::from(details.fields)).into());
+                if let Some(pixels) = details.thumbnail {
+                    window.set_file_thumbnail(Image::from_rgba8(pixels));
+                }
+            }
             Rendered::ImageUnavailable => {
                 window.set_preview_status("Не удалось загрузить изображение".into())
             }
-            Rendered::FileUnavailable => window.set_preview_status("Файл недоступен".into()),
         }
     }
 }

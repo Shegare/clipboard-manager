@@ -17,7 +17,7 @@ use super::{ClipboardWindow, HistoryThumbnail, ThumbnailStrip};
 
 const THUMBNAIL_SIZE: u32 = 64;
 const THUMBNAIL_CAPACITY: usize = 64;
-const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 
 pub(super) type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 

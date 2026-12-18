@@ -197,7 +197,13 @@ impl History {
     fn matches_filter(&self, entry: &Entry) -> bool {
         (!self.pinned_only || entry.pinned)
             && (self.query.is_empty()
-                || matches!(&entry.content, Content::Text(text) if matches_query(text, &self.query)))
+                || match &entry.content {
+                    Content::Text(text) => matches_query(text, &self.query),
+                    Content::Files(paths) => paths
+                        .iter()
+                        .any(|path| matches_query(&path.to_string_lossy(), &self.query)),
+                    Content::Image(_) => false,
+                })
     }
 
     pub fn visible_entry(&self, index: usize) -> Option<&Entry> {
@@ -442,6 +448,36 @@ mod tests {
         assert!(history.selection().is_none());
         assert!(history.filter("", false));
         assert_eq!(visible_ids(&history), [3, 2, 1]);
+        assert!(history.selection().is_none());
+    }
+
+    #[test]
+    fn filtering_finds_names_and_parent_paths_of_any_group_member() {
+        let files = Entry {
+            id: 2,
+            content: Content::Files(
+                [
+                    PathBuf::from("/tmp/Первая папка/отчёт.txt"),
+                    PathBuf::from("/tmp/СкрИншОты/Новый Кадр.png"),
+                ]
+                .into(),
+            ),
+            copied_at: 20,
+            pinned: true,
+        };
+        let mut history = History::default();
+        history.replace(
+            vec![entry(3, "новый кадр"), files, entry(1, "другое")],
+            Some(2),
+        );
+        history.select(1);
+        assert!(history.filter("НОВЫЙ КАДР", false));
+        assert_eq!(visible_ids(&history), [3, 2]);
+        assert!(history.filter("новый кадр", true));
+        assert_eq!(visible_ids(&history), [2]);
+        assert!(history.filter("скриншоты/новый", true));
+        assert_eq!(selection(&history), Some((Selection::Row(0), 2)));
+        assert!(history.filter("нет такого", false));
         assert!(history.selection().is_none());
     }
 

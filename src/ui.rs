@@ -1,3 +1,4 @@
+mod files;
 mod pictures;
 mod preview;
 

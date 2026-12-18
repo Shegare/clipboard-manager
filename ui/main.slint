@@ -20,6 +20,11 @@ export struct HistoryThumbnail {
     source: image,
 }
 
+export struct FilePreviewField {
+    label: string,
+    value: string,
+}
+
 export struct ThumbnailStrip {
     first: int,
     items: [HistoryThumbnail],
@@ -187,6 +192,8 @@ export component ClipboardWindow inherits Window {
     in property <bool> recent-selected;
     private property <bool> show-times: self.width - 2 * Theme.panel-padding > 315px;
     in property <[string]> preview-blocks;
+    in property <[FilePreviewField]> file-fields;
+    in property <image> file-thumbnail;
     in property <string> preview-status;
     in property <image> preview-image;
     in property <ThumbnailStrip> thumbnail-strip;
@@ -330,6 +337,7 @@ export component ClipboardWindow inherits Window {
 
     public function reset-preview() {
         preview.content-y = 0px;
+        file-details.content-y = 0px;
         root.set-image-scale(0);
     }
 
@@ -659,7 +667,7 @@ export component ClipboardWindow inherits Window {
                         Rectangle {
                             vertical-stretch: 1;
                             preview := ListView {
-                                visible: !root.has-picture;
+                                visible: !root.has-picture && root.file-fields.length == 0;
                                 horizontal-scrollbar-policy: always-off;
                                 for block in root.preview-blocks: Rectangle {
                                     height: max(body.font-size, body.preferred-height);
@@ -670,6 +678,47 @@ export component ClipboardWindow inherits Window {
                                         color: Theme.text;
                                         font-family: Theme.mono;
                                         wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                visible: root.file-fields.length > 0;
+                                spacing: 10px;
+                                if root.file-thumbnail.width > 0: Rectangle {
+                                    height: 104px;
+                                    background: Theme.image-background;
+                                    border-radius: Theme.icon-corner;
+                                    clip: true;
+                                    Image {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        source: root.file-thumbnail;
+                                        image-fit: contain;
+                                        accessible-label: "Миниатюра файла";
+                                    }
+                                }
+                                file-details := ListView {
+                                    horizontal-scrollbar-policy: always-off;
+                                    for field in root.file-fields: Rectangle {
+                                        height: field-label.preferred-height
+                                            + (field.value == "" ? 0px : field-value.preferred-height + 2px)
+                                            + 8px;
+                                        field-label := Caption {
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: self.preferred-height;
+                                            text: field.label;
+                                            wrap: word-wrap;
+                                        }
+                                        field-value := Text {
+                                            visible: field.value != "";
+                                            width: parent.width;
+                                            height: self.preferred-height;
+                                            y: field-label.height + 2px;
+                                            text: field.value;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
                                     }
                                 }
                             }

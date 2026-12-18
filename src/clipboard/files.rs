@@ -1,8 +1,8 @@
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use rustix::fs::{Access, AtFlags, CWD, accessat};
@@ -84,24 +84,26 @@ pub fn encode(paths: &[PathBuf], newline: &str) -> String {
 }
 
 pub fn check_access(paths: &[PathBuf]) -> io::Result<()> {
-    for path in paths {
-        let metadata = fs::metadata(path)?;
-        let access = if metadata.is_dir() {
-            Access::READ_OK | Access::EXEC_OK
-        } else if metadata.is_file() {
-            Access::READ_OK
-        } else {
-            return Err(io::Error::other("Path is neither a file nor a directory"));
-        };
-        accessat(CWD, path, access, AtFlags::EACCESS)?;
-    }
-    Ok(())
+    paths
+        .iter()
+        .try_for_each(|path| accessible_metadata(path).map(drop))
+}
+
+pub fn accessible_metadata(path: &Path) -> io::Result<Metadata> {
+    let metadata = fs::metadata(path)?;
+    let access = if metadata.is_dir() {
+        Access::READ_OK | Access::EXEC_OK
+    } else if metadata.is_file() {
+        Access::READ_OK
+    } else {
+        return Err(io::Error::other("Path is neither a file nor a directory"));
+    };
+    accessat(CWD, path, access, AtFlags::EACCESS)?;
+    Ok(metadata)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     #[test]
