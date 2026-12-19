@@ -12,7 +12,14 @@ Local clipboard history for Wayland. Requires a compositor that supports the `ex
 
 ## Installation and usage
 
-On Arch Linux x86_64, download the `.pkg.tar.zst` file from [GitHub Releases](https://github.com/Shegare/clipboard-manager/releases) and install it with `sudo pacman -U ./<package-file>`.
+On Arch Linux x86_64, use the GitHub CLI (`gh`) to download and install the latest package from [GitHub Releases](https://github.com/Shegare/clipboard-manager/releases).
+
+```sh
+gh release download --repo Shegare/clipboard-manager --pattern '*-x86_64.pkg.tar.zst' --output clipboard-manager.pkg.tar.zst &&
+  doas pacman -U ./clipboard-manager.pkg.tar.zst
+```
+
+If you use `sudo`, replace `doas` with `sudo`.
 
 To build the Arch package from a checkout, run `makepkg -s` in the project directory. To publish a new version, update the version in `Cargo.toml`, `Cargo.lock`, and `PKGBUILD`, then push the matching tag (for example, `v0.1.0`). GitHub Actions builds and tests the package before attaching it to the release.
 

@@ -12,7 +12,14 @@
 
 ## Установка и запуск
 
-На Arch Linux x86_64 скачайте файл `.pkg.tar.zst` из [GitHub Releases](https://github.com/Shegare/clipboard-manager/releases) и установите его командой `sudo pacman -U ./<файл-пакета>`.
+На Arch Linux x86_64 скачайте и установите последний пакет из [GitHub Releases](https://github.com/Shegare/clipboard-manager/releases) с помощью GitHub CLI (`gh`).
+
+```sh
+gh release download --repo Shegare/clipboard-manager --pattern '*-x86_64.pkg.tar.zst' --output clipboard-manager.pkg.tar.zst &&
+  doas pacman -U ./clipboard-manager.pkg.tar.zst
+```
+
+Если вы пользуетесь `sudo`, замените `doas` на `sudo`.
 
 Для сборки Arch-пакета запустите `makepkg -s` в каталоге проекта. Чтобы опубликовать новую версию, обновите номер версии в `Cargo.toml`, `Cargo.lock` и `PKGBUILD`, затем отправьте соответствующий тег (например, `v0.1.0`). GitHub Actions соберёт и проверит пакет, затем прикрепит его к релизу.
 
