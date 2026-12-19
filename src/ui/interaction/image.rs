@@ -1,6 +1,5 @@
-use slint::ComponentHandle;
-
-use crate::ui::{ClipboardWindow, ImageView, ImageViewport, Interaction};
+use crate::ui::prelude::*;
+use crate::ui::{ImageView, ImageViewport, Interaction};
 
 struct Zoom {
     wheel_step: f32,

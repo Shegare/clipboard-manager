@@ -4,11 +4,10 @@ mod keyboard;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use slint::{ComponentHandle, Model};
+use slint::Model;
 
-use super::{
-    ClipboardWindow, FocusTarget, HistoryDrag, HistoryDrop, HistoryViewport, Interaction, Theme,
-};
+use super::prelude::*;
+use super::{FocusTarget, HistoryDrag, HistoryDrop, HistoryViewport, Interaction, Theme};
 
 pub(super) fn connect(window: &ClipboardWindow) {
     keyboard::connect(window);

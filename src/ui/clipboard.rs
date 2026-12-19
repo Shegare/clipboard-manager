@@ -3,15 +3,16 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 
 use calloop::channel::Sender as CalloopSender;
-use slint::{ComponentHandle, SharedString};
+use slint::SharedString;
 
 use crate::clipboard::{self, CopyRequest};
 use crate::history::Content;
 
 use super::history::show_selection;
+use super::prelude::*;
 use super::preview::Preview;
 use super::window::{hide, show_window_error};
-use super::{ClipboardWindow, PasteState, Ui, loc};
+use super::{PasteState, Ui, loc};
 
 impl Ui {
     pub(super) fn connect_copy_actions(

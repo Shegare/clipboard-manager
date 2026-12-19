@@ -8,13 +8,14 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, RgbaImage, imageops};
-use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 use crate::config::Dev;
 use crate::history::{Content, Entry, History};
 use crate::storage::{limited_reader, read_png};
 
-use super::{ClipboardWindow, HistoryThumbnail, ThumbnailStrip};
+use super::prelude::*;
+use super::{HistoryThumbnail, ThumbnailStrip};
 
 pub(super) type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 

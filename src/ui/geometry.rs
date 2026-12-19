@@ -1,10 +1,10 @@
-use slint::{ComponentHandle, LogicalSize};
+use slint::LogicalSize;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-use super::ClipboardWindow;
+use super::prelude::*;
 use crate::clipboard::paste::APP_ID;
 
 #[derive(Default)]

@@ -1,8 +1,8 @@
-use slint::ComponentHandle;
 use slint::language::KeyEvent;
 use slint::platform::Key;
 
-use crate::ui::{ClipboardWindow, FocusTarget, Interaction, SearchEdit};
+use crate::ui::prelude::*;
+use crate::ui::{FocusTarget, Interaction, SearchEdit};
 
 #[derive(Debug, PartialEq)]
 enum Action {

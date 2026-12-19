@@ -2,15 +2,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime};
-use slint::{ComponentHandle, Model, SharedString, VecModel};
+use slint::{Model, SharedString, VecModel};
 
 use crate::history::{Content, Entry, History, Selection};
 use crate::locale::Locale;
 use crate::storage;
 
 use super::pictures::Thumbnails;
+use super::prelude::*;
 use super::preview::Preview;
-use super::{ClipboardWindow, HistoryItem, Ui};
+use super::{HistoryItem, Ui};
 
 impl Ui {
     pub(super) fn connect_date_refresh(&self) {

@@ -2,15 +2,16 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 
-use slint::{CloseRequestResponse, ComponentHandle, PlatformError, VecModel};
+use slint::{CloseRequestResponse, PlatformError, VecModel};
 
 use crate::clipboard::paste::{self, Target};
 use crate::config::{Config, Dev, ui::apply_config};
 use crate::history::History;
 use crate::ipc::{Command, Reply};
 
+use super::prelude::*;
 use super::preview::Preview;
-use super::{ClipboardWindow, PasteState, Ui, geometry, loc};
+use super::{PasteState, Ui, geometry, loc};
 
 impl Ui {
     pub(super) fn new(

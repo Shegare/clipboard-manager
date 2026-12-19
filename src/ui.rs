@@ -5,6 +5,7 @@ mod geometry;
 mod history;
 mod interaction;
 mod pictures;
+mod prelude;
 mod preview;
 mod window;
 
