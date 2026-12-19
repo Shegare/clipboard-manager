@@ -77,8 +77,8 @@ confirmation_width = 390
 resize_handle_length = 40
 
 [History]
-# 0 снимает соответствующий лимит. Закреплённые записи сохраняются.
+# 0 disables the corresponding limit. Pinned entries are kept.
 max_entries = 1000
 max_mib = 1024
 max_age_days = 0
-age_from = "added" # "last_copy" учитывает дату последнего копирования
+age_from = "added" # "last_copy" measures age from the most recent copy.
