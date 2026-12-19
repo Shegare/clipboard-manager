@@ -41,7 +41,7 @@ jobs:
               runuser -u builder -- tar -xf - -C /home/builder/source
               echo "builder ALL=(root) NOPASSWD: /usr/bin/pacman" > /etc/sudoers.d/builder
               chmod 0440 /etc/sudoers.d/builder
-              pacman -Syu --noconfirm
+              pacman -Syu --needed --noconfirm ttf-dejavu
               cd /home/builder/source
               runuser -u builder -- makepkg --syncdeps --noconfirm
               install -m644 -- ./*.pkg.tar.zst /dist/

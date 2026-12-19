@@ -5,7 +5,7 @@ pkgdesc='Local clipboard history for Wayland'
 arch=('x86_64')
 url='https://github.com/Shegare/clipboard-manager'
 license=('GPL-3.0-or-later')
-depends=('fontconfig' 'glibc' 'libgcc' 'libxkbcommon' 'sqlite' 'wayland')
+depends=('fontconfig' 'glibc' 'libgcc' 'libxkbcommon' 'sqlite' 'ttf-font' 'wayland')
 makedepends=('cargo')
 options=('!debug')
 
