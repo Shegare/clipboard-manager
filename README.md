@@ -12,9 +12,13 @@ Local clipboard history for Wayland. Requires a compositor that supports the `ex
 
 ## Installation and usage
 
+On Arch Linux x86_64, download the `.pkg.tar.zst` file from [GitHub Releases](https://github.com/Shegare/clipboard-manager/releases) and install it with `sudo pacman -U ./<package-file>`.
+
+To build the Arch package from a checkout, run `makepkg -s` in the project directory. To publish a new version, update the version in `Cargo.toml`, `Cargo.lock`, and `PKGBUILD`, then push the matching tag (for example, `v0.1.0`). GitHub Actions builds and tests the package before attaching it to the release.
+
 Building requires Rust and the `sqlite` package. To run from the project directory, use `cargo run -- show`.
 
-Install the binary in `~/.local/bin` with the following command.
+To install from source, run the following command and make sure `~/.local/bin` is in your `PATH`.
 
 ```sh
 cargo install --locked --path . --root "$HOME/.local"
@@ -36,16 +40,16 @@ cargo install --locked --path . --root "$HOME/.local"
 
 ## Example setup with niri
 
-Add the startup command at the top level of `~/.config/niri/config.kdl`. Replace `/home/USER` with the path to your home directory.
+Add the startup command at the top level of `~/.config/niri/config.kdl`.
 
 ```kdl
-spawn-at-startup "/home/USER/.local/bin/clipboard-manager" "daemon"
+spawn-at-startup "clipboard-manager" "daemon"
 ```
 
 Add this shortcut to your existing `binds` block to open the history window.
 
 ```kdl
-Alt+Shift+V { spawn "/home/USER/.local/bin/clipboard-manager" "toggle"; }
+Alt+Shift+V { spawn "clipboard-manager" "toggle"; }
 ```
 
 Add this rule at the top level after your general `window-rule` blocks. It opens the clipboard manager as a focused floating window, removes niri's focus ring and border, and rounds the window corners.
@@ -74,7 +78,7 @@ Open `~/.config/waybar/config.jsonc` or `~/.config/waybar/config`. Add `"tray"` 
 }
 ```
 
-Restart Waybar. To show the tray icon in the current session, run `~/.local/bin/clipboard-manager daemon`. Left-click the icon to open the history window or right-click it for a menu with commands to show or hide the window or quit the clipboard manager.
+Restart Waybar. To show the tray icon in the current session, run `clipboard-manager daemon`. Left-click the icon to open the history window or right-click it for a menu with commands to show or hide the window or quit the clipboard manager.
 
 ## Configuration and history storage
 

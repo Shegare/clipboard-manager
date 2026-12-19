@@ -12,9 +12,13 @@
 
 ## Установка и запуск
 
+На Arch Linux x86_64 скачайте файл `.pkg.tar.zst` из [GitHub Releases](https://github.com/Shegare/clipboard-manager/releases) и установите его командой `sudo pacman -U ./<файл-пакета>`.
+
+Для сборки Arch-пакета запустите `makepkg -s` в каталоге проекта. Чтобы опубликовать новую версию, обновите номер версии в `Cargo.toml`, `Cargo.lock` и `PKGBUILD`, затем отправьте соответствующий тег (например, `v0.1.0`). GitHub Actions соберёт и проверит пакет, затем прикрепит его к релизу.
+
 Для сборки нужны Rust и пакет `sqlite`. Запустить из каталога проекта можно командой `cargo run -- show`.
 
-Установите бинарник в `~/.local/bin` следующей командой.
+Для установки из исходников выполните следующую команду и убедитесь, что `~/.local/bin` есть в `PATH`.
 
 ```sh
 cargo install --locked --path . --root "$HOME/.local"
@@ -36,16 +40,16 @@ cargo install --locked --path . --root "$HOME/.local"
 
 ## Пример настройки для niri
 
-В `~/.config/niri/config.kdl` добавьте автозапуск на верхнем уровне. Замените `/home/USER` на путь к своему домашнему каталогу.
+В `~/.config/niri/config.kdl` добавьте автозапуск на верхнем уровне.
 
 ```kdl
-spawn-at-startup "/home/USER/.local/bin/clipboard-manager" "daemon"
+spawn-at-startup "clipboard-manager" "daemon"
 ```
 
 Для вызова окна добавьте привязку в существующий блок `binds`.
 
 ```kdl
-Alt+Shift+V { spawn "/home/USER/.local/bin/clipboard-manager" "toggle"; }
+Alt+Shift+V { spawn "clipboard-manager" "toggle"; }
 ```
 
 Добавьте правило окна на верхнем уровне, после общих `window-rule`. Оно открывает менеджер в плавающем режиме с фокусом, убирает рамки niri и скругляет углы окна.
@@ -74,7 +78,7 @@ window-rule {
 }
 ```
 
-Перезапустите Waybar. Чтобы значок появился в текущей сессии, запустите `~/.local/bin/clipboard-manager daemon`. Левый клик открывает историю, правый — меню с командами показа, скрытия и выхода.
+Перезапустите Waybar. Чтобы значок появился в текущей сессии, запустите `clipboard-manager daemon`. Левый клик открывает историю, правый — меню с командами показа, скрытия и выхода.
 
 ## Настройки и хранение истории
 

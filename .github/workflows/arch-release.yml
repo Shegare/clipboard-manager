@@ -1,0 +1,59 @@
+name: Release Arch Linux package
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+concurrency:
+  group: arch-release-${{ github.ref }}
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check release version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          source ./PKGBUILD
+          cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ "$RELEASE_TAG" != "v$pkgver" || "$cargo_version" != "$pkgver" ]]; then
+            echo "Release tag ($RELEASE_TAG), PKGBUILD ($pkgver), and Cargo.toml ($cargo_version) must match."
+            exit 1
+          fi
+
+      - name: Build and test the Arch package
+        run: |
+          mkdir -p dist
+          git archive HEAD | docker run --rm -i \
+            --volume "$PWD/dist:/dist" \
+            archlinux:base-devel bash -euc '
+              useradd --create-home builder
+              install -d -o builder -g builder /home/builder/source
+              runuser -u builder -- tar -xf - -C /home/builder/source
+              echo "builder ALL=(root) NOPASSWD: /usr/bin/pacman" > /etc/sudoers.d/builder
+              chmod 0440 /etc/sudoers.d/builder
+              pacman -Syu --noconfirm
+              cd /home/builder/source
+              runuser -u builder -- makepkg --syncdeps --noconfirm
+              install -m644 -- ./*.pkg.tar.zst /dist/
+            '
+
+      - name: Publish the package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/*.pkg.tar.zst --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/*.pkg.tar.zst --verify-tag --generate-notes
+          fi
