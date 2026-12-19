@@ -1,0 +1,129 @@
+import { Theme } from "../theme.slint";
+import { HistoryItem, HistoryThumbnail } from "../shared/ui-types.slint";
+import { ActionButton, ActionIcon, PinGlyph, ThemedIcon } from "../components/controls.slint";
+import { loc } from "../shared/localization.slint";
+
+export component HistoryRow inherits Rectangle {
+    in property <HistoryItem> entry;
+    in property <HistoryThumbnail> thumbnail;
+    in property <bool> selected;
+    in property <bool> show-time;
+    in property <bool> recent;
+    in property <bool> grip-hovered;
+    in property <bool> dragged;
+    callback clicked;
+    callback toggle-pin;
+    private property <length> pin-width: recent ? 0px : 32px;
+    private property <length> grip-width: recent ? 0px : Theme.grip-width;
+    private property <length> end-width: pin-width + grip-width;
+    private property <bool> has-thumbnail: entry.image-key == thumbnail.key && thumbnail.source.width > 0;
+
+    opacity: dragged ? 0.55 : 1;
+    border-radius: Theme.row-corner;
+    border-width: recent ? 0px : 1px;
+    border-color: selected ? Theme.accent : transparent;
+    background: recent ? transparent : selected ? Theme.selected : pointer.has-hover ? Theme.surface : transparent;
+
+    kind := Rectangle {
+        x: root.recent ? 0px : 8px;
+        y: (parent.height - self.height) / 2;
+        width: root.recent ? 24px : 25px;
+        height: self.width;
+        border-radius: Theme.icon-corner;
+        background: Theme.icon;
+        clip: true;
+        if entry.image-key == "" && !entry.file-group: Text {
+            text: "Aa";
+            color: Theme.accent;
+            font-family: Theme.mono;
+            font-size: Theme.caption-size;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        if entry.file-group: ThemedIcon {
+            width: 16px;
+            height: 16px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("../../assets/icons/history-folder.svg");
+            tint: Theme.accent;
+        }
+        if entry.image-key != "" && !root.has-thumbnail: ThemedIcon {
+            width: 16px;
+            height: 16px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("../../assets/icons/history-image.svg");
+            tint: Theme.accent;
+        }
+        if root.has-thumbnail: Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.thumbnail.source;
+            image-fit: cover;
+        }
+    }
+
+    summary := Text {
+        x: kind.x + kind.width + 9px;
+        width: max(0px, time-label.x - self.x - (show-time ? 8px : 0px));
+        text: entry.summary;
+        color: Theme.text;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    time-label := Text {
+        x: parent.width - self.width - root.end-width - 8px;
+        width: show-time ? min(self.preferred-width, max(0px,
+            parent.width - root.end-width - 16px - summary.x - 24px)) : 0px;
+        height: parent.height;
+        text: entry.copied-time;
+        visible: show-time;
+        overflow: elide;
+        font-size: Theme.caption-size;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+
+    pointer := TouchArea {
+        enabled: !root.recent;
+        x: 0px;
+        width: parent.width - root.end-width;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+
+    if !root.recent: ActionButton {
+        x: parent.width - root.end-width;
+        y: 4px;
+        width: root.pin-width - 4px;
+        height: parent.height - 8px;
+        quiet: true;
+        active: root.entry.pinned;
+        glyph: ActionIcon.pin;
+        accessible-label: root.entry.pinned ? loc.get_string("history-unpin") : loc.get_string("history-pin");
+        accessible-checkable: true;
+        accessible-checked: self.active;
+        clicked => { root.toggle-pin(); }
+    }
+
+    if !root.recent: Rectangle {
+        x: parent.width - root.grip-width;
+        y: 4px;
+        width: root.grip-width;
+        height: parent.height - 8px;
+        background: root.grip-hovered ? Theme.icon : transparent;
+        border-radius: Theme.icon-corner;
+        accessible-role: text;
+        accessible-label: loc.get_string("history-reorder-handle");
+        Text {
+            text: "⠿";
+            color: root.grip-hovered ? Theme.accent : Theme.muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 17px;
+        }
+    }
+}

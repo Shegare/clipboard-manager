@@ -1,0 +1,129 @@
+import { FocusTarget, Interaction, SearchEdit } from "../shared/interaction.slint";
+import { Theme } from "../theme.slint";
+import { loc } from "../shared/localization.slint";
+import { ActionButton, ActionIcon, ThemedIcon } from "controls.slint";
+
+export component Toolbar inherits HorizontalLayout {
+    out property <bool> pinned-only;
+    in property <bool> preview-visible;
+    callback filter-changed(string, bool);
+    callback toggle-preview();
+    callback copy-query-selection(string, int, int);
+
+    forward-focus: search;
+
+    public function edit-search(action: SearchEdit) {
+        if (action == SearchEdit.copy) {
+            root.copy-query-selection(search.text, search.anchor-position-byte-offset, search.cursor-position-byte-offset);
+        }
+        if (action == SearchEdit.select-all) { search.select-all(); }
+        if (action == SearchEdit.paste) { search.paste(); }
+        if (action == SearchEdit.cut) { search.cut(); }
+    }
+
+    public function clear-filter() {
+        search.text = "";
+        root.pinned-only = false;
+        root.filter-changed("", false);
+    }
+
+    public function toggle-pinned-filter() {
+        root.pinned-only = !root.pinned-only;
+        root.filter-changed(search.text, root.pinned-only);
+    }
+
+    public function append-to-search(text: string) {
+        search.focus();
+        search.text += text;
+        search.select-all();
+        search.clear-selection();
+        root.filter-changed(search.text, root.pinned-only);
+    }
+
+    height: Theme.toolbar-height;
+    spacing: Theme.toolbar-gap;
+
+    Rectangle {
+        private property <length> text-start: Theme.search-padding + Theme.search-icon-size + Theme.search-icon-gap;
+        horizontal-stretch: 1;
+        background: Theme.surface;
+        border-width: 1px;
+        border-radius: Theme.row-corner;
+        border-color: search.has-focus ? Theme.accent : Theme.border;
+
+        TouchArea {
+            mouse-cursor: MouseCursor.text;
+            clicked => { search.focus(); }
+        }
+
+        ThemedIcon {
+            x: Theme.search-padding;
+            y: (parent.height - self.height) / 2;
+            width: Theme.search-icon-size;
+            height: Theme.search-icon-size;
+            source: @image-url("../../assets/icons/search.svg");
+            tint: search.has-focus ? Theme.accent : Theme.muted;
+        }
+
+        Rectangle {
+            x: parent.text-start;
+            width: max(0px, parent.width - self.x - Theme.search-padding);
+            height: parent.height;
+            clip: true;
+
+            Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: loc.get_string("history-search");
+                color: Theme.muted;
+                visible: search.text == "" && search.preedit-text == "";
+                vertical-alignment: center;
+            }
+
+            search := TextInput {
+                property <length> scroll-x;
+                x: min(0px, max(parent.width - self.width, self.scroll-x));
+                width: max(parent.width, self.preferred-width + self.text-cursor-width);
+                height: parent.height;
+                vertical-alignment: center;
+                color: Theme.text;
+                selection-background-color: Theme.selected;
+                selection-foreground-color: Theme.text;
+                accessible-label: loc.get_string("history-search");
+                cursor-position-changed(position) => {
+                    if (position.x + self.x < 0px) {
+                        self.scroll-x = -position.x;
+                    } else if (position.x + self.x + self.text-cursor-width > parent.width) {
+                        self.scroll-x = parent.width - position.x - self.text-cursor-width;
+                    }
+                }
+                edited => { root.filter-changed(self.text, root.pinned-only); }
+                key-pressed(event) => {
+                    return Interaction.key-pressed(event, FocusTarget.search) ? accept : reject;
+                }
+            }
+        }
+    }
+
+    ActionButton {
+        width: 140px;
+        label: loc.get_string("history-pinned");
+        label-color: Theme.muted;
+        active: root.pinned-only;
+        glyph: ActionIcon.pin;
+        accessible-checkable: true;
+        accessible-checked: self.active;
+        clicked => { root.toggle-pinned-filter(); }
+    }
+
+    ActionButton {
+        width: Theme.toolbar-height;
+        glyph: ActionIcon.preview;
+        active: root.preview-visible;
+        accessible-label: root.preview-visible ? loc.get_string("preview-hide") : loc.get_string("preview-show");
+        accessible-checkable: true;
+        accessible-checked: self.active;
+        clicked => { root.toggle-preview(); }
+    }
+}

@@ -1,0 +1,123 @@
+import { ImageView, ImageViewport, Interaction } from "../shared/interaction.slint";
+import { Theme } from "../theme.slint";
+import { loc } from "../shared/localization.slint";
+import { ActionButton, Caption } from "../components/controls.slint";
+
+export component ImagePreview inherits Rectangle {
+    in property <image> preview-image;
+
+    out property <bool> fit: root.view.scale == 0;
+    out property <bool> actual-size: root.view.scale == 1;
+    // At 100%, source pixels map to physical output pixels.
+    private property <length> image-width: root.preview-image.width * 1phx;
+    private property <length> image-height: root.preview-image.height * 1phx;
+    private property <float> fit-scale: root.image-width > 0px && root.image-height > 0px
+        ? min(root.width / root.image-width, root.height / root.image-height) : 0;
+    private property <float> visible-scale: root.fit ? root.fit-scale : root.view.scale;
+    private property <ImageView> view;
+    private property <ImageViewport> viewport: {
+        width: root.width,
+        height: root.height,
+        image-width: root.image-width,
+        image-height: root.image-height,
+        fit-scale: root.fit-scale,
+    };
+
+    public function set-image-scale(scale: float) {
+        root.view = { scale: scale };
+    }
+
+    function pan(dx: length, dy: length) {
+        root.view = Interaction.pan-image(root.view, root.viewport, dx, dy);
+    }
+
+    background: Theme.image-background;
+    border-radius: Theme.icon-corner;
+    clip: true;
+
+    changed width => { root.pan(0px, 0px); }
+    changed height => { root.pan(0px, 0px); }
+
+    picture := Image {
+        width: root.image-width * root.visible-scale;
+        height: root.image-height * root.visible-scale;
+        x: max(0px, (parent.width - self.width) / 2) + root.view.x;
+        y: max(0px, (parent.height - self.height) / 2) + root.view.y;
+        source: root.preview-image;
+        image-fit: contain;
+        accessible-label: loc.get_string("preview-image-label");
+    }
+
+    TouchArea {
+        private property <length> last-x;
+        private property <length> last-y;
+        private property <bool> can-pan: picture.width > self.width || picture.height > self.height;
+        mouse-cursor: self.can-pan
+            ? (self.pressed ? MouseCursor.grabbing : MouseCursor.grab)
+            : MouseCursor.default;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                self.last-x = self.mouse-x;
+                self.last-y = self.mouse-y;
+            }
+        }
+        moved => {
+            if (self.pressed && self.can-pan) {
+                root.pan(self.mouse-x - self.last-x, self.mouse-y - self.last-y);
+            }
+            self.last-x = self.mouse-x;
+            self.last-y = self.mouse-y;
+        }
+        scroll-event(event) => {
+            root.view = Interaction.zoom-image(root.view, root.viewport, event.delta-y, self.mouse-x, self.mouse-y);
+            return accept;
+        }
+    }
+}
+
+export component ImageZoomControls inherits Rectangle {
+    in property <image> preview-image;
+    in property <bool> fit;
+    in property <bool> actual-size;
+    callback set-image-scale(float);
+
+    private property <bool> compact: self.width < Theme.preview-compact-at-width;
+    height: self.compact ? 48px : 26px;
+    vertical-stretch: 0;
+
+    Caption {
+        x: 0px;
+        y: parent.compact ? 0px : (parent.height - self.height) / 2;
+        height: 16px;
+        width: parent.compact ? parent.width : max(0px, zoom.x - 6px);
+        text: loc.get_string_with_args("preview-image-dimensions", [
+            { name: "width", value: "\{root.preview-image.width}" },
+            { name: "height", value: "\{root.preview-image.height}" },
+        ]);
+        overflow: elide;
+        vertical-alignment: center;
+    }
+
+    zoom := HorizontalLayout {
+        x: parent.compact ? 0px : parent.width - self.width;
+        y: parent.height - self.height;
+        width: 122px;
+        height: 26px;
+        spacing: 4px;
+        ActionButton {
+            width: 70px;
+            label: loc.get_string("preview-image-fit");
+            active: root.fit;
+            accessible-checkable: true;
+            accessible-checked: self.active;
+            clicked => { root.set-image-scale(0); }
+        }
+        ActionButton {
+            label: loc.get_string("preview-image-actual-size");
+            active: root.actual-size;
+            accessible-checkable: true;
+            accessible-checked: self.active;
+            clicked => { root.set-image-scale(1); }
+        }
+    }
+}

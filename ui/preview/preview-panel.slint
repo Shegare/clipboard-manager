@@ -1,0 +1,160 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { loc } from "../shared/localization.slint";
+import { ThemedIcon } from "../components/controls.slint";
+import { FilePreviewField, FilePreviewIcon } from "../shared/ui-types.slint";
+import { ImagePreview, ImageZoomControls } from "image-preview.slint";
+
+component FileKindIcon inherits ThemedIcon {
+    in property <FilePreviewIcon> kind;
+    width: 18px;
+    height: 18px;
+    tint: Theme.accent;
+    source: kind == FilePreviewIcon.image ? @image-url("../../assets/icons/file-image.svg")
+        : kind == FilePreviewIcon.pdf ? @image-url("../../assets/icons/file-pdf.svg")
+        : kind == FilePreviewIcon.video ? @image-url("../../assets/icons/file-video.svg")
+        : kind == FilePreviewIcon.audio ? @image-url("../../assets/icons/file-audio.svg")
+        : kind == FilePreviewIcon.archive ? @image-url("../../assets/icons/file-archive.svg")
+        : kind == FilePreviewIcon.folder ? @image-url("../../assets/icons/file-folder.svg")
+        : @image-url("../../assets/icons/file.svg");
+}
+
+component FileField inherits Rectangle {
+    in property <FilePreviewField> field;
+
+    private property <bool> has-icon: field.icon != FilePreviewIcon.none;
+    private property <length> label-height: max(has-icon ? 18px : 0px, field-label.preferred-height);
+    height: label-height
+        + (field.value == "" ? 0px : field-value.preferred-height + 2px)
+        + 8px;
+    if field.icon != FilePreviewIcon.none: FileKindIcon {
+        x: 0px;
+        y: 0px;
+        kind: field.icon;
+    }
+    field-label := Text {
+        y: (parent.label-height - self.height) / 2;
+        x: parent.has-icon ? 26px : 0px;
+        width: parent.width - self.x;
+        height: self.preferred-height;
+        text: field.label;
+        color: parent.has-icon ? Theme.text : Theme.muted;
+        font-size: parent.has-icon ? Theme.label-size : Theme.caption-size;
+        font-weight: parent.has-icon ? 400 : 600;
+        wrap: word-wrap;
+    }
+    field-value := Text {
+        visible: field.value != "";
+        x: field-label.x;
+        width: field-label.width;
+        height: self.preferred-height;
+        y: parent.label-height + 2px;
+        text: field.value;
+        color: parent.has-icon ? Theme.muted : Theme.text;
+        wrap: word-wrap;
+    }
+}
+
+component FileDetails inherits VerticalLayout {
+    in property <[FilePreviewField]> file-fields;
+    in property <image> file-thumbnail;
+    in property <length> panel-height;
+
+    public function reset-scroll() {
+        details.content-y = 0px;
+    }
+
+    spacing: 10px;
+    if root.file-thumbnail.width > 0: Rectangle {
+        height: min(104px, root.panel-height * 0.26);
+        background: Theme.image-background;
+        border-radius: Theme.icon-corner;
+        clip: true;
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.file-thumbnail;
+            image-fit: contain;
+            accessible-label: loc.get_string("preview-file-thumbnail");
+        }
+    }
+    details := ListView {
+        horizontal-scrollbar-policy: always-off;
+        for item in root.file-fields: FileField {
+            field: item;
+        }
+    }
+}
+
+export component PreviewPanel inherits Rectangle {
+    in property <[string]> preview-blocks;
+    in property <[FilePreviewField]> file-fields;
+    in property <image> file-thumbnail;
+    in property <string> preview-status;
+    in property <image> preview-image;
+
+    private property <bool> has-picture: root.preview-image.width > 0;
+
+    public function reset() {
+        preview.content-y = 0px;
+        file-details.reset-scroll();
+        image-preview.set-image-scale(0);
+    }
+
+    clip: true;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.row-corner;
+    accessible-role: groupbox;
+    accessible-label: loc.get_string("preview-title");
+
+    VerticalLayout {
+        padding: Theme.preview-padding;
+        spacing: 10px;
+
+        if root.has-picture: ImageZoomControls {
+            preview-image: root.preview-image;
+            fit: image-preview.fit;
+            actual-size: image-preview.actual-size;
+            set-image-scale(scale) => { image-preview.set-image-scale(scale); }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            preview := ListView {
+                visible: !root.has-picture && root.file-fields.length == 0;
+                horizontal-scrollbar-policy: always-off;
+                for block in root.preview-blocks: Rectangle {
+                    height: max(body.font-size, body.preferred-height);
+                    body := Text {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        text: block;
+                        color: Theme.text;
+                        font-family: Theme.mono;
+                        font-size: Theme.preview-size;
+                        line-height-factor: Theme.preview-line-height;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            file-details := FileDetails {
+                visible: root.file-fields.length > 0;
+                file-fields: root.file-fields;
+                file-thumbnail: root.file-thumbnail;
+                panel-height: root.height;
+            }
+
+            image-preview := ImagePreview {
+                visible: root.has-picture;
+                preview-image: root.preview-image;
+            }
+            if root.preview-status != "": Text {
+                text: root.preview-status;
+                color: Theme.muted;
+            }
+        }
+    }
+}

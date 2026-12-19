@@ -1,0 +1,281 @@
+import { ListView, Palette } from "std-widgets.slint";
+import { HistoryDrag, HistoryDrop, Interaction } from "../shared/interaction.slint";
+import { Theme } from "../theme.slint";
+import { HistoryItem, HistoryThumbnail, ThumbnailStrip } from "../shared/ui-types.slint";
+import { loc } from "../shared/localization.slint";
+import { Caption, ThemedIcon } from "../components/controls.slint";
+import { HistoryRow } from "history-row.slint";
+
+component RecentEntry inherits Rectangle {
+    in property <HistoryItem> entry;
+    in property <HistoryThumbnail> thumbnail;
+    in property <bool> selected;
+    in property <bool> show-time;
+    callback copy-recent();
+
+    height: Theme.recent-height;
+    vertical-stretch: 0;
+    border-radius: Theme.row-corner;
+    border-width: 1px;
+    border-color: recent-pointer.has-hover || root.selected ? Theme.accent : Theme.border;
+    background: root.selected ? Theme.selected : Theme.surface;
+    accessible-role: button;
+    accessible-label: loc.get_string_with_args("history-recent-description", [
+        { name: "summary", value: root.entry.summary },
+    ]);
+    accessible-action-default => { root.copy-recent(); }
+
+    ThemedIcon {
+        x: 0px;
+        y: 0px;
+        width: Theme.row-corner;
+        height: parent.height;
+        source: @image-url("../../assets/icons/recent-accent.svg");
+        tint: Theme.accent;
+    }
+
+    VerticalLayout {
+        padding: Theme.recent-padding;
+        padding-bottom: 5px;
+        spacing: 3px;
+        Caption {
+            text: loc.get_string("history-recent");
+            color: Theme.accent;
+        }
+        HistoryRow {
+            entry: root.entry;
+            thumbnail: root.thumbnail;
+            show-time: root.show-time;
+            recent: true;
+        }
+    }
+
+    recent-pointer := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.copy-recent(); }
+    }
+}
+
+component HistoryScrollBar inherits TouchArea {
+    in property <length> viewport-height;
+    in property <length> vertical-padding;
+    in property <length> thumb-vertical-padding;
+    in property <length> content-height;
+    in-out property <length> content-y;
+
+    private property <length> scroll-range: max(0px, root.content-height - root.viewport-height);
+    private property <length> thumb-inset: min(root.thumb-vertical-padding, root.height / 4);
+    private property <length> thumb-area-height: root.height - 2 * root.thumb-inset;
+    private property <length> thumb-travel: root.thumb-area-height - thumb.height;
+    private property <length> grab-offset;
+    private property <bool> active: root.has-hover || root.pressed;
+
+    y: root.vertical-padding;
+    height: max(0px, root.viewport-height - 2 * root.vertical-padding);
+    visible: root.scroll-range > 0px && root.width > 0px && root.height > 0px;
+
+    track := Rectangle {
+        x: (parent.width - self.width) / 2;
+        width: min(parent.width, 14px);
+        height: parent.height;
+        border-radius: self.width / 2;
+        background: Palette.alternate-background;
+        opacity: root.active ? 1 : 0;
+        animate opacity { duration: 150ms; easing: ease-out; }
+    }
+
+    thumb := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: root.thumb-inset + (root.scroll-range > 0px
+            ? root.thumb-travel * clamp(-root.content-y / root.scroll-range, 0, 1) : 0px);
+        width: min(track.width, root.active ? 6px : 2px);
+        height: min(root.thumb-area-height, max(16px,
+            root.thumb-area-height * (root.viewport-height / max(root.content-height, 1px))));
+        border-radius: self.width / 2;
+        background: Palette.border;
+        animate width { duration: 150ms; easing: ease-out; }
+    }
+
+    function drag-thumb() {
+        if (root.thumb-travel > 0px) {
+            root.content-y = -root.scroll-range
+                * clamp((root.mouse-y - root.thumb-inset - root.grab-offset) / root.thumb-travel, 0, 1);
+        }
+    }
+
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+            if (root.mouse-y >= thumb.y && root.mouse-y < thumb.y + thumb.height) {
+                root.grab-offset = root.mouse-y - thumb.y;
+            } else {
+                root.grab-offset = thumb.height / 2;
+                root.drag-thumb();
+            }
+        }
+    }
+    moved => {
+        if (root.pressed) {
+            root.drag-thumb();
+        }
+    }
+    scroll-event(event) => {
+        if (event.delta-y == 0px) {
+            return reject;
+        }
+        root.content-y = clamp(root.content-y + event.delta-y, -root.scroll-range, 0px);
+        return accept;
+    }
+}
+
+export component HistoryPanel inherits VerticalLayout {
+    in property <[HistoryItem]> entries;
+    in property <int> selected-index: -1;
+    in property <HistoryItem> recent-entry;
+    in property <bool> has-recent;
+    in property <bool> recent-selected;
+    in property <bool> show-times;
+    in property <ThumbnailStrip> thumbnail-strip;
+    in property <HistoryThumbnail> recent-thumbnail;
+    in property <bool> has-query;
+    in property <bool> pinned-only;
+    out property <int> first-thumbnail-row: root.row-at(0px);
+    out property <int> end-thumbnail-row: root.row-at(history.visible-height) + 1;
+    in property <HistoryDrag> drag;
+
+    callback activate(int);
+    callback copy-recent();
+    callback toggle-pin(int);
+    callback focus-navigation();
+
+    private property <HistoryThumbnail> empty-thumbnail;
+    private property <HistoryDrop> drop-target: root.drag.dragging ? Interaction.history-drop({
+        width: history.visible-width,
+        height: history.visible-height,
+        content-y: history.content-y,
+        content-height: history.content-height,
+        item-height: Theme.item-height,
+        row-count: root.entries.length,
+    }, drag-grip.x + drag-grip.mouse-x, drag-grip.mouse-y) : { gap: -1 };
+
+    pure function thumbnail-at(index: int) -> HistoryThumbnail {
+        let relative = index - root.thumbnail-strip.first;
+        return relative >= 0 && relative < root.thumbnail-strip.items.length
+            ? root.thumbnail-strip.items[relative] : root.empty-thumbnail;
+    }
+
+    public function reset-history-scroll() {
+        history.content-y = 0px;
+    }
+
+    pure function row-at(y: length) -> int {
+        return floor((y - history.content-y) / Theme.item-height);
+    }
+
+    public function reveal-selection() {
+        history.ensure-row-visible(root.selected-index, ScrollBehavior.instant);
+    }
+
+    public function on-prepend() {
+        if (history.content-y < 0px) {
+            history.content-y -= Theme.item-height;
+        }
+    }
+
+    spacing: 8px;
+
+    if root.has-recent: RecentEntry {
+        entry: root.recent-entry;
+        thumbnail: root.recent-thumbnail;
+        selected: root.recent-selected;
+        show-time: root.show-times;
+        copy-recent => { root.copy-recent(); }
+    }
+
+    Caption { text: loc.get_string("history-title"); }
+
+    Rectangle {
+        vertical-stretch: 1;
+        if root.entries.length == 0: Text {
+            text: root.has-query ? loc.get_string("history-no-results")
+                : root.pinned-only ? loc.get_string("history-no-pinned") : loc.get_string("history-empty");
+            color: Theme.muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        history := ListView {
+            horizontal-scrollbar-policy: always-off;
+            vertical-scrollbar-policy: always-off;
+            for item[index] in root.entries: Rectangle {
+                height: Theme.item-height;
+                HistoryRow {
+                    x: Theme.scrollbar-gutter;
+                    height: parent.height - Theme.row-gap;
+                    width: max(0px, history.visible-width - Theme.scrollbar-gutter);
+                    y: 0px;
+                    entry: item;
+                    thumbnail: root.thumbnail-at(index);
+                    selected: index == root.selected-index;
+                    dragged: root.drag.dragging && index == root.drag.source;
+                    grip-hovered: drag-grip.has-hover && index == root.row-at(drag-grip.mouse-y);
+                    show-time: root.show-times;
+                    toggle-pin => { root.toggle-pin(index); }
+                    clicked => {
+                        root.focus-navigation();
+                        root.activate(index);
+                    }
+                }
+            }
+        }
+        HistoryScrollBar {
+            x: 0px;
+            width: min(Theme.scrollbar-gutter, history.visible-width);
+            viewport-height: history.visible-height;
+            vertical-padding: Theme.scrollbar-vertical-padding;
+            thumb-vertical-padding: Theme.scrollbar-thumb-vertical-padding;
+            content-height: history.content-height;
+            content-y <=> history.content-y;
+        }
+        Rectangle {
+            visible: root.drop-target.gap >= 0 && root.drop-target.gap != root.drag.source
+                && root.drop-target.gap != root.drag.source + 1;
+            x: Theme.scrollbar-gutter + 4px;
+            y: clamp(history.content-y + root.drop-target.gap * Theme.item-height,
+                0px, max(0px, history.visible-height - self.height));
+            width: max(0px, history.visible-width - Theme.scrollbar-gutter - 8px);
+            height: 2px;
+            border-radius: 1px;
+            background: Theme.accent;
+        }
+        // Keep the pointer grab on the viewport when the source row scrolls away.
+        drag-grip := TouchArea {
+            x: history.visible-width - self.width;
+            width: min(Theme.grip-width, max(0px, history.visible-width - Theme.scrollbar-gutter));
+            height: history.visible-height;
+            enabled: root.entries.length > 1;
+            mouse-cursor: root.drag.dragging ? MouseCursor.grabbing
+                : root.row-at(self.mouse-y) < root.entries.length
+                    ? MouseCursor.grab : MouseCursor.default;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.cancel) {
+                    Interaction.end-history-drag(-1);
+                } else if (event.button == PointerEventButton.left && event.touch-finger-id == 0) {
+                    if (event.kind == PointerEventKind.down) {
+                        Interaction.begin-history-drag(root.row-at(self.mouse-y));
+                    } else if (event.kind == PointerEventKind.up) {
+                        Interaction.end-history-drag(root.drop-target.gap);
+                    }
+                }
+            }
+            moved => {
+                if (root.drag.source >= 0 && !root.drag.dragging) {
+                    Interaction.move-history-drag(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                }
+            }
+        }
+        Timer {
+            interval: Theme.drag-interval;
+            running: root.drop-target.autoscroll;
+            triggered => { history.content-y = root.drop-target.scroll-y; }
+        }
+    }
+}

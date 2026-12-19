@@ -1,0 +1,24 @@
+export global loc {
+    pure callback get_string(string) -> string;
+    pure callback get_string_with_args(string, [{ name: string, value: string }]) -> string;
+
+    get_string(key) => {
+        if (!Platform.uses-mock-data) {
+            return "";
+        }
+        return key == "app-title" ? "Clipboard Manager"
+            : key == "history-search" ? "Search history"
+            : key == "history-pinned" ? "Pinned only"
+            : key == "history-title" ? "History"
+            : key == "preview-title" ? "Preview"
+            : key == "preview-hide" ? "Hide preview"
+            : key == "preview-show" ? "Show preview"
+            : key == "history-pin" ? "Pin"
+            : key == "history-unpin" ? "Unpin"
+            : key == "history-reorder-handle" ? "Reorder entry"
+            : key == "window-resize-panels" ? "Resize panels"
+            : key == "window-width" ? "Window width"
+            : key == "window-height" ? "Window height"
+            : "";
+    }
+}

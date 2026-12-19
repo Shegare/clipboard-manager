@@ -1,440 +1,72 @@
-import { ListView, Palette } from "std-widgets.slint";
+import { FocusTarget, HistoryDrag, Interaction, SearchEdit } from "shared/interaction.slint";
 import { Theme } from "theme.slint";
-export { Theme }
+import { loc } from "shared/localization.slint";
+import { FilePreviewField, FilePreviewIcon, HistoryItem, HistoryThumbnail, ThumbnailStrip } from "shared/ui-types.slint";
+import { ResizeHandle, ThemedIcon } from "components/controls.slint";
+import { Toolbar } from "components/toolbar.slint";
+import { HistoryPanel } from "history/history-panel.slint";
+import { PreviewPanel } from "preview/preview-panel.slint";
+import { DeleteDialog } from "components/delete-dialog.slint";
 
-export global loc {
-    pure callback get_string(string) -> string;
-    pure callback get_string_with_args(string, [{ name: string, value: string }]) -> string;
-}
-
-component Caption inherits Text {
-    color: Theme.muted;
-    font-size: Theme.caption-size;
-    font-weight: 600;
-}
-
-component HistoryScrollBar inherits TouchArea {
-    in property <length> viewport-height;
-    in property <length> vertical-padding;
-    in property <length> thumb-vertical-padding;
-    in property <length> content-height;
-    in-out property <length> content-y;
-
-    private property <length> scroll-range: max(0px, root.content-height - root.viewport-height);
-    private property <length> thumb-inset: min(root.thumb-vertical-padding, root.height / 4);
-    private property <length> thumb-area-height: root.height - 2 * root.thumb-inset;
-    private property <length> thumb-travel: root.thumb-area-height - thumb.height;
-    private property <length> grab-offset;
-    private property <bool> active: root.has-hover || root.pressed;
-
-    y: root.vertical-padding;
-    height: max(0px, root.viewport-height - 2 * root.vertical-padding);
-    visible: root.scroll-range > 0px && root.width > 0px && root.height > 0px;
-
-    track := Rectangle {
-        x: (parent.width - self.width) / 2;
-        width: min(parent.width, 14px);
-        height: parent.height;
-        border-radius: self.width / 2;
-        background: Palette.alternate-background;
-        opacity: root.active ? 1 : 0;
-        animate opacity { duration: 150ms; easing: ease-out; }
-    }
-
-    thumb := Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: root.thumb-inset + (root.scroll-range > 0px
-            ? root.thumb-travel * clamp(-root.content-y / root.scroll-range, 0, 1) : 0px);
-        width: min(track.width, root.active ? 6px : 2px);
-        height: min(root.thumb-area-height, max(16px,
-            root.thumb-area-height * (root.viewport-height / max(root.content-height, 1px))));
-        border-radius: self.width / 2;
-        background: Palette.border;
-        animate width { duration: 150ms; easing: ease-out; }
-    }
-
-    function drag-thumb() {
-        if (root.thumb-travel > 0px) {
-            root.content-y = -root.scroll-range
-                * clamp((root.mouse-y - root.thumb-inset - root.grab-offset) / root.thumb-travel, 0, 1);
-        }
-    }
-
-    pointer-event(event) => {
-        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-            if (root.mouse-y >= thumb.y && root.mouse-y < thumb.y + thumb.height) {
-                root.grab-offset = root.mouse-y - thumb.y;
-            } else {
-                root.grab-offset = thumb.height / 2;
-                root.drag-thumb();
-            }
-        }
-    }
-    moved => {
-        if (root.pressed) {
-            root.drag-thumb();
-        }
-    }
-    scroll-event(event) => {
-        if (event.delta-y == 0px) {
-            return reject;
-        }
-        root.content-y = clamp(root.content-y + event.delta-y, -root.scroll-range, 0px);
-        return accept;
-    }
-}
-
-export struct HistoryItem {
-    summary: string,
-    copied-time: string,
-    pinned: bool,
-    image-key: string,
-    file-group: bool,
-}
-
-export struct HistoryThumbnail {
-    key: string,
-    source: image,
-}
-
-export enum FilePreviewIcon { none, image, pdf, video, audio, archive, folder, file }
-
-export struct FilePreviewField {
-    label: string,
-    value: string,
-    icon: FilePreviewIcon,
-}
-
-component ThemedIcon inherits Image {
-    in property <color> tint;
-    colorize: tint;
-    visible: tint.alpha > 0;
-    image-fit: fill;
-}
-
-component FileKindIcon inherits ThemedIcon {
-    in property <FilePreviewIcon> kind;
-    width: 18px;
-    height: 18px;
-    tint: Theme.accent;
-    source: kind == FilePreviewIcon.image ? @image-url("../assets/icons/file-image.svg")
-        : kind == FilePreviewIcon.pdf ? @image-url("../assets/icons/file-pdf.svg")
-        : kind == FilePreviewIcon.video ? @image-url("../assets/icons/file-video.svg")
-        : kind == FilePreviewIcon.audio ? @image-url("../assets/icons/file-audio.svg")
-        : kind == FilePreviewIcon.archive ? @image-url("../assets/icons/file-archive.svg")
-        : kind == FilePreviewIcon.folder ? @image-url("../assets/icons/file-folder.svg")
-        : @image-url("../assets/icons/file.svg");
-}
-
-export struct ThumbnailStrip {
-    first: int,
-    items: [HistoryThumbnail],
-}
-
-component PinGlyph inherits Rectangle {
-    in property <bool> pinned;
-    in property <bool> hovered;
-    private property <color> glyph-color: pinned ? Theme.pin-active : hovered ? Theme.accent : Theme.muted;
-    width: Theme.pin-size;
-    height: Theme.pin-size;
-
-    ThemedIcon {
-        width: parent.width;
-        height: parent.height;
-        source: @image-url("../assets/icons/pin-needle.svg");
-        tint: root.pinned ? Theme.pin-needle : root.glyph-color;
-    }
-
-    ThemedIcon {
-        width: parent.width;
-        height: parent.height;
-        source: root.pinned ? @image-url("../assets/icons/pin-filled.svg") : @image-url("../assets/icons/pin-outline.svg");
-        tint: root.glyph-color;
-    }
-}
-
-enum ActionIcon { none, pin, preview }
-
-component ActionButton inherits Rectangle {
-    in property <string> label;
-    in property <brush> label-color: Theme.text;
-    in property <bool> active;
-    in property <bool> quiet;
-    in property <ActionIcon> glyph;
-    callback clicked;
-
-    border-radius: Theme.row-corner;
-    border-width: quiet ? 0px : 1px;
-    border-color: active || pointer.has-hover ? Theme.accent : Theme.border;
-    background: pointer.has-hover || (active && !quiet)
-        ? Theme.selected : quiet ? transparent : Theme.surface;
-    accessible-role: button;
-    accessible-label: label;
-    accessible-action-default => { root.clicked(); }
-
-    HorizontalLayout {
-        alignment: center;
-        spacing: 5px;
-        if root.glyph == ActionIcon.pin: PinGlyph {
-            pinned: root.active;
-            hovered: pointer.has-hover;
-            y: (parent.height - self.height) / 2;
-        }
-        if root.glyph == ActionIcon.preview: ThemedIcon {
-            width: 18px;
-            height: 18px;
-            y: (parent.height - self.height) / 2;
-            source: root.active ? @image-url("../assets/icons/preview-visible.svg") : @image-url("../assets/icons/preview-hidden.svg");
-            tint: root.active || pointer.has-hover ? Theme.accent : Theme.muted;
-        }
-        if root.label != "": Text {
-            text: root.label;
-            color: root.active || pointer.has-hover ? Theme.accent : root.label-color;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-    }
-
-    pointer := TouchArea {
-        mouse-cursor: MouseCursor.pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
-component ResizeHandle inherits Rectangle {
-    in property <string> label;
-    in property <bool> vertical;
-    in property <bool> active;
-    out property <bool> focused: keys.has-focus;
-    callback adjust(int);
-    callback other-key(KeyEvent) -> EventResult;
-
-    accessible-role: slider;
-    accessible-label: label;
-    border-radius: 5px;
-    background: keys.has-focus || active ? Theme.selected : transparent;
-    forward-focus: keys;
-
-    Rectangle {
-        width: root.vertical ? 3px : 28px;
-        height: root.vertical ? 28px : 3px;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        border-radius: 2px;
-        background: keys.has-focus || root.active ? Theme.accent : Theme.border;
-    }
-
-    keys := FocusScope {
-        enabled: root.visible;
-        focus-on-click: false;
-        key-pressed(event) => {
-            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
-                if (event.text == (root.vertical ? Key.LeftArrow : Key.UpArrow)) {
-                    root.adjust(-1);
-                    return accept;
-                }
-                if (event.text == (root.vertical ? Key.RightArrow : Key.DownArrow)) {
-                    root.adjust(1);
-                    return accept;
-                }
-            }
-            return root.other-key(event);
-        }
-    }
-}
-
-component HistoryRow inherits Rectangle {
-    in property <HistoryItem> entry;
-    in property <HistoryThumbnail> thumbnail;
-    in property <bool> selected;
-    in property <bool> show-time;
-    in property <bool> recent;
-    in property <bool> grip-hovered;
-    in property <bool> dragged;
-    callback clicked;
-    callback toggle-pin;
-    private property <length> pin-width: recent ? 0px : 32px;
-    private property <length> grip-width: recent ? 0px : Theme.grip-width;
-    private property <length> end-width: pin-width + grip-width;
-    private property <bool> has-thumbnail: entry.image-key == thumbnail.key && thumbnail.source.width > 0;
-
-    opacity: dragged ? 0.55 : 1;
-    border-radius: Theme.row-corner;
-    border-width: recent ? 0px : 1px;
-    border-color: selected ? Theme.accent : transparent;
-    background: recent ? transparent : selected ? Theme.selected : pointer.has-hover ? Theme.surface : transparent;
-
-    kind := Rectangle {
-        x: root.recent ? 0px : 8px;
-        y: (parent.height - self.height) / 2;
-        width: root.recent ? 24px : 25px;
-        height: self.width;
-        border-radius: Theme.icon-corner;
-        background: Theme.icon;
-        clip: true;
-        if entry.image-key == "" && !entry.file-group: Text {
-            text: "Aa";
-            color: Theme.accent;
-            font-family: Theme.mono;
-            font-size: Theme.caption-size;
-            font-weight: 600;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-        if entry.file-group: ThemedIcon {
-            width: 16px;
-            height: 16px;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            source: @image-url("../assets/icons/history-folder.svg");
-            tint: Theme.accent;
-        }
-        if entry.image-key != "" && !root.has-thumbnail: ThemedIcon {
-            width: 16px;
-            height: 16px;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            source: @image-url("../assets/icons/history-image.svg");
-            tint: Theme.accent;
-        }
-        if root.has-thumbnail: Image {
-            width: parent.width;
-            height: parent.height;
-            source: root.thumbnail.source;
-            image-fit: cover;
-        }
-    }
-
-    summary := Text {
-        x: kind.x + kind.width + 9px;
-        width: max(0px, time-label.x - self.x - (show-time ? 8px : 0px));
-        text: entry.summary;
-        color: Theme.text;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-
-    time-label := Text {
-        x: parent.width - self.width - root.end-width - 8px;
-        width: show-time ? min(self.preferred-width, max(0px,
-            parent.width - root.end-width - 16px - summary.x - 24px)) : 0px;
-        height: parent.height;
-        text: entry.copied-time;
-        visible: show-time;
-        overflow: elide;
-        font-size: Theme.caption-size;
-        color: Theme.muted;
-        vertical-alignment: center;
-    }
-
-    pointer := TouchArea {
-        enabled: !root.recent;
-        x: 0px;
-        width: parent.width - root.end-width;
-        mouse-cursor: MouseCursor.pointer;
-        clicked => { root.clicked(); }
-    }
-
-    if !root.recent: ActionButton {
-        x: parent.width - root.end-width;
-        y: 4px;
-        width: root.pin-width - 4px;
-        height: parent.height - 8px;
-        quiet: true;
-        active: root.entry.pinned;
-        glyph: ActionIcon.pin;
-        accessible-label: root.entry.pinned ? loc.get_string("history-unpin") : loc.get_string("history-pin");
-        accessible-checkable: true;
-        accessible-checked: self.active;
-        clicked => { root.toggle-pin(); }
-    }
-
-    if !root.recent: Rectangle {
-        x: parent.width - root.grip-width;
-        y: 4px;
-        width: root.grip-width;
-        height: parent.height - 8px;
-        background: root.grip-hovered ? Theme.icon : transparent;
-        border-radius: Theme.icon-corner;
-        accessible-role: text;
-        accessible-label: loc.get_string("history-reorder-handle");
-        Text {
-            text: "⠿";
-            color: root.grip-hovered ? Theme.accent : Theme.muted;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            font-size: 17px;
-        }
-    }
-}
+export { Interaction, Theme, loc, FilePreviewField, FilePreviewIcon, HistoryItem, HistoryThumbnail, ThumbnailStrip }
 
 export component ClipboardWindow inherits Window {
-    in property <[HistoryItem]> entries;
-    in property <int> selected-index: -1;
+    in property <[HistoryItem]> entries: Platform.uses-mock-data ? [
+        { summary: "Review the release notes", copied-time: "14:32", pinned: true },
+        { summary: "Draft ideas for next week", copied-time: "14:26" },
+    ] : [];
+    in property <int> selected-index: Platform.uses-mock-data ? 0 : -1;
     in property <HistoryItem> recent-entry;
     in property <bool> has-recent;
     in property <bool> recent-selected;
     private property <bool> stacked: panels.width <= root.stacked-at-width;
     in property <bool> preview-visible: true;
-    private property <bool> show-divider: root.preview-visible && !root.stacked;
+    out property <bool> show-divider: root.preview-visible && !root.stacked;
     private property <bool> show-times: panels.width > root.hide-time-at-width;
-    in property <float> initial-history-share;
-    in property <float> min-history-share;
-    in property <float> max-history-share;
-    in property <float> stacked-history-share;
+    in property <float> initial-history-share: Platform.uses-mock-data ? 0.48 : 0;
+    in property <float> min-history-share: Platform.uses-mock-data ? 0.28 : 0;
+    in property <float> max-history-share: Platform.uses-mock-data ? 0.72 : 0;
+    in property <float> stacked-history-share: Platform.uses-mock-data ? 0.63 : 0;
     in property <float> panel-resize-step;
     in property <int> window-resize-step;
-    in property <length> stacked-at-width;
-    in property <length> hide-time-at-width;
+    in property <length> stacked-at-width: Platform.uses-mock-data ? 480px : 0px;
+    in property <length> hide-time-at-width: Platform.uses-mock-data ? 315px : 0px;
     in property <length> zoom-wheel-step;
     in property <float> zoom-step-factor;
     in property <int> zoom-max-steps;
     in property <float> zoom-out-limit;
     in property <float> zoom-in-limit;
     in property <int> summary-chars;
-    private property <float> history-share: root.initial-history-share;
-    in property <[string]> preview-blocks;
+    in-out property <float> history-share: root.initial-history-share;
+    in-out property <HistoryDrag> history-drag: { source: -1 };
+    out property <length> view-width: root.width;
+    out property <length> view-height: root.height;
+    in property <[string]> preview-blocks: Platform.uses-mock-data ? [
+        "Review the release notes",
+        "Check the changelog and verify the examples.",
+    ] : [];
     in property <[FilePreviewField]> file-fields;
     in property <image> file-thumbnail;
     in property <string> preview-status;
     in property <image> preview-image;
     in property <ThumbnailStrip> thumbnail-strip;
     in property <HistoryThumbnail> recent-thumbnail;
-    out property <int> first-thumbnail-row: root.row-at(0px);
-    out property <int> end-thumbnail-row: root.row-at(history.visible-height) + 1;
+    out property <int> first-thumbnail-row: history-panel.first-thumbnail-row;
+    out property <int> end-thumbnail-row: history-panel.end-thumbnail-row;
     in property <string> error-message;
     in property <bool> has-query;
-    private property <bool> pinned-only;
-    private property <bool> has-picture: root.preview-image.width > 0;
-    // Zero lets the image size follow the viewport in «Вписать» mode.
-    private property <float> image-scale;
-    private property <length> image-x;
-    private property <length> image-y;
-    private property <float> fit-scale: root.has-picture ? min(
-        image-stage.width / (root.preview-image.width * 1phx),
-        image-stage.height / (root.preview-image.height * 1phx)) : 0;
-    private property <float> visible-image-scale: root.image-scale == 0 ? root.fit-scale : root.image-scale;
-    private property <HistoryThumbnail> empty-thumbnail;
-    private property <bool> confirming-deletion;
-    private property <string> delete-summary;
-    private property <int> drag-source: -1;
-    private property <bool> dragging;
-    private property <int> drop-gap: root.dragging && root.pointer-near-history()
-        ? clamp(round((clamp(drag-grip.mouse-y, 0px, history.visible-height) - history.content-y)
-            / Theme.item-height), 0, root.entries.length)
-        : -1;
     callback activate(int);
     callback navigate(int);
-    in property <int> initial-width;
-    in property <int> initial-height;
+    in property <int> initial-width: Platform.uses-mock-data ? 720 : 0;
+    in property <int> initial-height: Platform.uses-mock-data ? 440 : 0;
     in property <int> configured-min-width;
     in property <int> configured-min-height;
     in property <int> configured-max-width;
     in property <int> configured-max-height;
-    in property <int> window-min-width;
-    in property <int> window-min-height;
-    in property <int> window-max-width;
-    in property <int> window-max-height;
+    in property <int> window-min-width: Platform.uses-mock-data ? 350 : 0;
+    in property <int> window-min-height: Platform.uses-mock-data ? 310 : 0;
+    in property <int> window-max-width: Platform.uses-mock-data ? 1200 : 0;
+    in property <int> window-max-height: Platform.uses-mock-data ? 720 : 0;
     callback resize-window(int, int);
     callback copy-selection(bool);
     callback copy-recent;
@@ -455,196 +87,70 @@ export component ClipboardWindow inherits Window {
     changed first-thumbnail-row => { root.refresh-thumbnails(); }
     changed end-thumbnail-row => { root.refresh-thumbnails(); }
 
-    pure function thumbnail-at(index: int) -> HistoryThumbnail {
-        let relative = index - root.thumbnail-strip.first;
-        return relative >= 0 && relative < root.thumbnail-strip.items.length
-            ? root.thumbnail-strip.items[relative] : root.empty-thumbnail;
-    }
-
     public function reset-view() {
         root.cancel-reorder();
         root.reset-history-scroll();
         root.history-share = root.initial-history-share;
-        search.focus();
+        toolbar.focus();
     }
 
     changed show-divider => {
         if (!root.show-divider && divider.focused) {
-            width-handle.focus();
+            width-handle.focus-handle();
         }
     }
 
-    function handle-resize-focus(event: KeyEvent) -> bool {
-        if (event.text != Key.F6 || event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
-            return false;
-        }
-        if (!event.repeat) {
-            if (event.modifiers.shift) {
-                if (width-handle.focused) {
-                    search.focus();
-                } else if (height-handle.focused) {
-                    width-handle.focus();
-                } else if (divider.focused || !root.show-divider) {
-                    height-handle.focus();
-                } else {
-                    divider.focus();
-                }
-            } else if (width-handle.focused) {
-                height-handle.focus();
-            } else if (height-handle.focused && root.show-divider) {
-                divider.focus();
-            } else if (height-handle.focused || divider.focused) {
-                search.focus();
-            } else {
-                width-handle.focus();
-            }
-        }
-        return true;
+    public function focus-target(target: FocusTarget) {
+        if (target == FocusTarget.history) { keyboard.focus(); }
+        if (target == FocusTarget.search) { toolbar.focus(); }
+        if (target == FocusTarget.width) { width-handle.focus-handle(); }
+        if (target == FocusTarget.height) { height-handle.focus-handle(); }
+        if (target == FocusTarget.divider) { divider.focus-handle(); }
     }
 
-    function resize-handle-key(event: KeyEvent) -> EventResult {
-        if (root.handle-resize-focus(event) || root.handle-filter-key(event)) {
-            return accept;
-        }
-        if (event.text == Key.Escape) {
-            if (!event.repeat) {
-                root.dismiss();
-            }
-            return accept;
-        }
-        if (root.is-search-shortcut(event)) {
-            search.focus();
-            return accept;
-        }
-        return reject;
+    public function edit-search(action: SearchEdit) {
+        toolbar.edit-search(action);
+    }
+
+    public function toggle-pinned-filter() {
+        toolbar.toggle-pinned-filter();
     }
 
     public function reset-history-scroll() {
-        history.content-y = 0px;
+        history-panel.reset-history-scroll();
     }
 
     public function cancel-reorder() {
-        root.dragging = false;
-        root.drag-source = -1;
-    }
-
-    pure function row-at(y: length) -> int {
-        return floor((y - history.content-y) / Theme.item-height);
-    }
-
-    pure function pointer-near-history() -> bool {
-        return drag-grip.mouse-y >= -Theme.drag-edge
-            && drag-grip.mouse-y <= history.visible-height + Theme.drag-edge
-            && drag-grip.x + drag-grip.mouse-x >= -10px
-            && drag-grip.x + drag-grip.mouse-x <= history.visible-width + 10px;
+        root.history-drag = { source: -1 };
     }
 
     public function clear-filter() {
-        search.text = "";
-        root.pinned-only = false;
-        root.filter-changed("", false);
-    }
-
-    function toggle-pinned-filter() {
-        root.pinned-only = !root.pinned-only;
-        root.filter-changed(search.text, root.pinned-only);
-    }
-
-    function handle-filter-key(event: KeyEvent) -> bool {
-        if (event.text != Key.Tab || event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
-            return false;
-        }
-        if (!event.repeat) {
-            root.toggle-pinned-filter();
-        }
-        return true;
+        toolbar.clear-filter();
     }
 
     public function open-delete-prompt(summary: string) {
-        root.delete-summary = summary;
-        root.confirming-deletion = true;
-        delete-keys.focus();
+        delete-dialog.open(summary);
     }
 
     public function close-delete-prompt() {
-        root.confirming-deletion = false;
-        root.delete-summary = "";
+        delete-dialog.close();
         keyboard.focus();
     }
 
     public function append-to-search(text: string) {
-        search.focus();
-        search.text += text;
-        search.select-all();
-        search.clear-selection();
-        root.filter-changed(search.text, root.pinned-only);
-    }
-
-    pure function navigation-direction(event: KeyEvent) -> int {
-        if (event.text == Key.UpArrow
-            || (event.modifiers.control
-                && (event.text == "k" || event.text == "K" || event.text == "л" || event.text == "Л"))) {
-            return -1;
-        }
-        if (event.text == Key.DownArrow
-            || (event.modifiers.control
-                && (event.text == "j" || event.text == "J" || event.text == "о" || event.text == "О"))) {
-            return 1;
-        }
-        return 0;
-    }
-
-    pure function is-copy-shortcut(event: KeyEvent) -> bool {
-        return event.modifiers.control
-            && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С");
-    }
-
-    pure function is-search-shortcut(event: KeyEvent) -> bool {
-        return event.modifiers.control
-            && (event.text == "f" || event.text == "F" || event.text == "а" || event.text == "А");
+        toolbar.append-to-search(text);
     }
 
     public function reset-preview() {
-        preview.content-y = 0px;
-        file-details.content-y = 0px;
-        root.set-image-scale(0);
-    }
-
-    function set-image-scale(scale: float) {
-        root.image-scale = scale;
-        root.position-image(0px, 0px);
-    }
-
-    function position-image(x: length, y: length) {
-        root.image-x = clamp(x, min(0px, image-stage.width - picture.width), 0px);
-        root.image-y = clamp(y, min(0px, image-stage.height - picture.height), 0px);
-    }
-
-    function zoom-image(delta: length, x: length, y: length) {
-        let current = root.visible-image-scale;
-        if (delta == 0px || current <= 0) {
-            return;
-        }
-        let steps = clamp(delta / root.zoom-wheel-step, -root.zoom-max-steps, root.zoom-max-steps);
-        let next = clamp(current * pow(root.zoom-step-factor, steps),
-            min(root.fit-scale, 1) / root.zoom-out-limit, max(root.fit-scale, 1) * root.zoom-in-limit);
-        if (next != current) {
-            let image-x = clamp((x - picture.x) / picture.width, 0, 1);
-            let image-y = clamp((y - picture.y) / picture.height, 0, 1);
-            root.image-scale = next;
-            root.position-image(x - picture.center-x - image-x * picture.width,
-                y - picture.center-y - image-y * picture.height);
-        }
+        preview-panel.reset();
     }
 
     public function reveal-selection() {
-        history.ensure-row-visible(root.selected-index, ScrollBehavior.instant);
+        history-panel.reveal-selection();
     }
 
     public function on-prepend() {
-        if (history.content-y < 0px) {
-            history.content-y -= Theme.item-height;
-        }
+        history-panel.on-prepend();
     }
 
     title: loc.get_string("app-title");
@@ -658,7 +164,7 @@ export component ClipboardWindow inherits Window {
     max-height: root.window-max-height * 1px;
     background: Theme.background;
     default-font-size: Theme.label-size;
-    forward-focus: search;
+    forward-focus: toolbar;
 
     Rectangle {
         border-color: Theme.border;
@@ -675,125 +181,11 @@ export component ClipboardWindow inherits Window {
             padding-bottom: Theme.panel-padding-bottom;
             spacing: Theme.content-gap;
 
-            HorizontalLayout {
-                height: Theme.toolbar-height;
-                spacing: Theme.toolbar-gap;
-
-                Rectangle {
-                    private property <length> text-start: Theme.search-padding + Theme.search-icon-size + Theme.search-icon-gap;
-                    horizontal-stretch: 1;
-                    background: Theme.surface;
-                    border-width: 1px;
-                    border-radius: Theme.row-corner;
-                    border-color: search.has-focus ? Theme.accent : Theme.border;
-
-                    TouchArea {
-                        mouse-cursor: MouseCursor.text;
-                        clicked => { search.focus(); }
-                    }
-
-                    ThemedIcon {
-                        x: Theme.search-padding;
-                        y: (parent.height - self.height) / 2;
-                        width: Theme.search-icon-size;
-                        height: Theme.search-icon-size;
-                        source: @image-url("../assets/icons/search.svg");
-                        tint: search.has-focus ? Theme.accent : Theme.muted;
-                    }
-
-                    Rectangle {
-                        x: parent.text-start;
-                        width: max(0px, parent.width - self.x - Theme.search-padding);
-                        height: parent.height;
-                        clip: true;
-
-                        Text {
-                            x: 0px;
-                            width: parent.width;
-                            height: parent.height;
-                            text: loc.get_string("history-search");
-                            color: Theme.muted;
-                            visible: search.text == "" && search.preedit-text == "";
-                            vertical-alignment: center;
-                        }
-
-                        search := TextInput {
-                            property <length> scroll-x;
-                            x: min(0px, max(parent.width - self.width, self.scroll-x));
-                            width: max(parent.width, self.preferred-width + self.text-cursor-width);
-                            height: parent.height;
-                            single-line: true;
-                            vertical-alignment: center;
-                            color: Theme.text;
-                            selection-background-color: Theme.selected;
-                            selection-foreground-color: Theme.text;
-                            accessible-label: loc.get_string("history-search");
-                            cursor-position-changed(position) => {
-                                if (position.x + self.x < 0px) {
-                                    self.scroll-x = -position.x;
-                                } else if (position.x + self.x + self.text-cursor-width > parent.width) {
-                                    self.scroll-x = parent.width - position.x - self.text-cursor-width;
-                                }
-                            }
-                            edited => { root.filter-changed(self.text, root.pinned-only); }
-                            key-pressed(event) => {
-                                if (event.text == Key.Escape) {
-                                    root.dismiss();
-                                    return accept;
-                                }
-                                if (root.handle-resize-focus(event) || root.handle-filter-key(event)) {
-                                    return accept;
-                                }
-                                if (root.navigation-direction(event) != 0) {
-                                    keyboard.focus();
-                                    root.navigate(root.navigation-direction(event));
-                                    return accept;
-                                }
-                                if (root.is-copy-shortcut(event)) {
-                                    if (!event.repeat) {
-                                        root.copy-query-selection(
-                                            self.text, self.anchor-position-byte-offset, self.cursor-position-byte-offset);
-                                    }
-                                    return accept;
-                                }
-                                if (event.modifiers.control && (event.text == "ф" || event.text == "Ф")) {
-                                    self.select-all();
-                                    return accept;
-                                }
-                                if (event.modifiers.control && (event.text == "м" || event.text == "М")) {
-                                    self.paste();
-                                    return accept;
-                                }
-                                if (event.modifiers.control && (event.text == "ч" || event.text == "Ч")) {
-                                    self.cut();
-                                    return accept;
-                                }
-                                return reject;
-                            }
-                        }
-                    }
-                }
-
-                ActionButton {
-                    width: 140px;
-                    label: loc.get_string("history-pinned");
-                    label-color: Theme.muted;
-                    active: root.pinned-only;
-                    glyph: ActionIcon.pin;
-                    accessible-checkable: true;
-                    accessible-checked: self.active;
-                    clicked => { root.toggle-pinned-filter(); }
-                }
-
-                ActionButton {
-                    width: Theme.toolbar-height;
-                    glyph: ActionIcon.preview;
-                    active: root.preview-visible;
-                    accessible-label: root.preview-visible ? loc.get_string("preview-hide") : loc.get_string("preview-show");
-                    accessible-checkable: true;
-                    accessible-checked: self.active;
-                    clicked => { root.toggle-preview(); }
-                }
+            toolbar := Toolbar {
+                preview-visible: root.preview-visible;
+                filter-changed(query, pinned-only) => { root.filter-changed(query, pinned-only); }
+                toggle-preview => { root.toggle-preview(); }
+                copy-query-selection(query, anchor, cursor) => { root.copy-query-selection(query, anchor, cursor); }
             }
 
             panels := Rectangle {
@@ -803,162 +195,27 @@ export component ClipboardWindow inherits Window {
                 private property <length> history-height: max(0px, self.height - self.stacked-gap) * root.stacked-history-share;
                 vertical-stretch: 1;
 
-                history-panel := VerticalLayout {
+                history-panel := HistoryPanel {
                     x: 0px;
                     y: 0px;
                     width: root.show-divider ? parent.split-width : parent.width;
                     height: root.preview-visible && root.stacked ? parent.history-height : parent.height;
-                    spacing: 8px;
 
-                    if root.has-recent: Rectangle {
-                        height: Theme.recent-height;
-                        vertical-stretch: 0;
-                        border-radius: Theme.row-corner;
-                        border-width: 1px;
-                        border-color: recent-pointer.has-hover || root.recent-selected ? Theme.accent : Theme.border;
-                        background: root.recent-selected ? Theme.selected : Theme.surface;
-                        accessible-role: button;
-                        accessible-label: loc.get_string_with_args("history-recent-description", [
-                            { name: "summary", value: root.recent-entry.summary },
-                        ]);
-                        accessible-action-default => { root.copy-recent(); }
-
-                        ThemedIcon {
-                            x: 0px;
-                            y: 0px;
-                            width: Theme.row-corner;
-                            height: parent.height;
-                            source: @image-url("../assets/icons/recent-accent.svg");
-                            tint: Theme.accent;
-                        }
-
-                        VerticalLayout {
-                            padding: Theme.recent-padding;
-                            padding-bottom: 5px;
-                            spacing: 3px;
-                            Caption {
-                                text: loc.get_string("history-recent");
-                                color: Theme.accent;
-                            }
-                            HistoryRow {
-                                entry: root.recent-entry;
-                                thumbnail: root.recent-thumbnail;
-                                show-time: root.show-times;
-                                recent: true;
-                            }
-                        }
-
-                        recent-pointer := TouchArea {
-                            mouse-cursor: MouseCursor.pointer;
-                            clicked => { root.copy-recent(); }
-                        }
-                    }
-
-                    Caption { text: loc.get_string("history-title"); }
-
-                    Rectangle {
-                        vertical-stretch: 1;
-                        if root.entries.length == 0: Text {
-                            text: root.has-query ? loc.get_string("history-no-results")
-                                : root.pinned-only ? loc.get_string("history-no-pinned") : loc.get_string("history-empty");
-                            color: Theme.muted;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        history := ListView {
-                            horizontal-scrollbar-policy: always-off;
-                            vertical-scrollbar-policy: always-off;
-                            for item[index] in root.entries: Rectangle {
-                                height: Theme.item-height;
-                                HistoryRow {
-                                    x: Theme.scrollbar-gutter;
-                                    height: parent.height - Theme.row-gap;
-                                    width: max(0px, history.visible-width - Theme.scrollbar-gutter);
-                                    y: 0px;
-                                    entry: item;
-                                    thumbnail: root.thumbnail-at(index);
-                                    selected: index == root.selected-index;
-                                    dragged: root.dragging && index == root.drag-source;
-                                    grip-hovered: drag-grip.has-hover && index == root.row-at(drag-grip.mouse-y);
-                                    show-time: root.show-times;
-                                    toggle-pin => { root.toggle-pin(index); }
-                                    clicked => {
-                                        keyboard.focus();
-                                        root.activate(index);
-                                    }
-                                }
-                            }
-                        }
-                        HistoryScrollBar {
-                            x: 0px;
-                            width: min(Theme.scrollbar-gutter, history.visible-width);
-                            viewport-height: history.visible-height;
-                            vertical-padding: Theme.scrollbar-vertical-padding;
-                            thumb-vertical-padding: Theme.scrollbar-thumb-vertical-padding;
-                            content-height: history.content-height;
-                            content-y <=> history.content-y;
-                        }
-                        Rectangle {
-                            visible: root.drop-gap >= 0 && root.drop-gap != root.drag-source
-                                && root.drop-gap != root.drag-source + 1;
-                            x: Theme.scrollbar-gutter + 4px;
-                            y: clamp(history.content-y + root.drop-gap * Theme.item-height,
-                                0px, max(0px, history.visible-height - self.height));
-                            width: max(0px, history.visible-width - Theme.scrollbar-gutter - 8px);
-                            height: 2px;
-                            border-radius: 1px;
-                            background: Theme.accent;
-                        }
-                        // Keep the pointer grab on the viewport when the source row scrolls away.
-                        drag-grip := TouchArea {
-                            x: history.visible-width - self.width;
-                            width: min(Theme.grip-width, max(0px, history.visible-width - Theme.scrollbar-gutter));
-                            height: history.visible-height;
-                            enabled: root.entries.length > 1;
-                            mouse-cursor: root.dragging ? MouseCursor.grabbing
-                                : root.row-at(self.mouse-y) < root.entries.length
-                                    ? MouseCursor.grab : MouseCursor.default;
-                            pointer-event(event) => {
-                                if (event.kind == PointerEventKind.cancel) {
-                                    root.cancel-reorder();
-                                } else if (event.button == PointerEventButton.left && event.touch-finger-id == 0) {
-                                    if (event.kind == PointerEventKind.down) {
-                                        let row = root.row-at(self.mouse-y);
-                                        if (row >= 0 && row < root.entries.length) {
-                                            root.drag-source = row;
-                                            keyboard.focus();
-                                        }
-                                    } else if (event.kind == PointerEventKind.up) {
-                                        let source = root.drag-source;
-                                        let gap = root.drop-gap;
-                                        root.cancel-reorder();
-                                        if (source >= 0 && gap >= 0) {
-                                            root.reorder-rows(source, gap);
-                                        }
-                                    }
-                                }
-                            }
-                            moved => {
-                                if (root.drag-source >= 0 && !root.dragging
-                                    && max(abs(self.mouse-x - self.pressed-x), abs(self.mouse-y - self.pressed-y))
-                                        >= Theme.drag-threshold) {
-                                    root.dragging = true;
-                                }
-                            }
-                        }
-                        Timer {
-                            interval: Theme.drag-interval;
-                            running: root.dragging && root.pointer-near-history()
-                                && (drag-grip.mouse-y < Theme.drag-edge
-                                    || drag-grip.mouse-y > history.visible-height - Theme.drag-edge);
-                            triggered => {
-                                let step = drag-grip.mouse-y < Theme.drag-edge
-                                    ? Theme.drag-scroll-step : -Theme.drag-scroll-step;
-                                history.content-y = clamp(history.content-y + step,
-                                    min(0px, history.visible-height - history.content-height), 0px);
-                            }
-                        }
-                    }
+                    entries: root.entries;
+                    selected-index: root.selected-index;
+                    recent-entry: root.recent-entry;
+                    has-recent: root.has-recent;
+                    recent-selected: root.recent-selected;
+                    show-times: root.show-times;
+                    thumbnail-strip: root.thumbnail-strip;
+                    recent-thumbnail: root.recent-thumbnail;
+                    has-query: root.has-query;
+                    pinned-only: toolbar.pinned-only;
+                    activate(index) => { root.activate(index); }
+                    copy-recent => { root.copy-recent(); }
+                    toggle-pin(index) => { root.toggle-pin(index); }
+                    drag: root.history-drag;
+                    focus-navigation => { keyboard.focus(); }
                 }
 
                 divider := ResizeHandle {
@@ -970,218 +227,36 @@ export component ClipboardWindow inherits Window {
                     vertical: true;
                     label: loc.get_string("window-resize-panels");
                     active: split-pointer.has-hover || split-pointer.pressed;
-                    adjust(direction) => {
-                        root.history-share = clamp(root.history-share + direction * root.panel-resize-step, root.min-history-share, root.max-history-share);
-                    }
-                    other-key(event) => { return root.resize-handle-key(event); }
+                    target: FocusTarget.divider;
 
                     split-pointer := TouchArea {
-                        private property <length> press-x;
-                        private property <float> press-share;
                         mouse-cursor: MouseCursor.col-resize;
                         pointer-event(event) => {
                             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                                divider.focus();
-                                self.press-x = divider.x + self.mouse-x;
-                                self.press-share = root.history-share;
+                                divider.focus-handle();
+                                Interaction.begin-panel-resize(divider.x + self.mouse-x);
                             }
                         }
                         moved => {
-                            if (self.pressed && panels.horizontal-space > 0px) {
-                                let distance = divider.x + self.mouse-x - self.press-x;
-                                root.history-share = clamp(self.press-share + distance / panels.horizontal-space, root.min-history-share, root.max-history-share);
+                            if (self.pressed) {
+                                Interaction.drag-panel(divider.x + self.mouse-x, panels.horizontal-space);
                             }
                         }
                     }
                 }
 
-                preview-panel := Rectangle {
+                preview-panel := PreviewPanel {
                     visible: root.preview-visible;
                     x: root.stacked ? 0px : parent.split-width + Theme.panel-gap;
                     y: root.stacked ? parent.history-height + parent.stacked-gap : 0px;
                     width: max(0px, parent.width - self.x);
                     height: max(0px, parent.height - self.y);
-                    clip: true;
-                    background: Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    border-radius: Theme.row-corner;
-                    accessible-role: groupbox;
-                    accessible-label: loc.get_string("preview-title");
 
-                    VerticalLayout {
-                        padding: Theme.preview-padding;
-                        spacing: 10px;
-
-                        if root.has-picture: Rectangle {
-                            private property <bool> compact: self.width < Theme.preview-compact-at-width;
-                            height: self.compact ? 48px : 26px;
-                            vertical-stretch: 0;
-
-                            Caption {
-                                x: 0px;
-                                y: parent.compact ? 0px : (parent.height - self.height) / 2;
-                                height: 16px;
-                                width: parent.compact ? parent.width : max(0px, zoom.x - 6px);
-                                text: loc.get_string_with_args("preview-image-dimensions", [
-                                    { name: "width", value: "\{root.preview-image.width}" },
-                                    { name: "height", value: "\{root.preview-image.height}" },
-                                ]);
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-
-                            zoom := HorizontalLayout {
-                                x: parent.compact ? 0px : parent.width - self.width;
-                                y: parent.height - self.height;
-                                width: 122px;
-                                height: 26px;
-                                spacing: 4px;
-                                ActionButton {
-                                    width: 70px;
-                                    label: loc.get_string("preview-image-fit");
-                                    active: root.image-scale == 0;
-                                    accessible-checkable: true;
-                                    accessible-checked: self.active;
-                                    clicked => { root.set-image-scale(0); }
-                                }
-                                ActionButton {
-                                    label: loc.get_string("preview-image-actual-size");
-                                    active: root.image-scale == 1;
-                                    accessible-checkable: true;
-                                    accessible-checked: self.active;
-                                    clicked => { root.set-image-scale(1); }
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            vertical-stretch: 1;
-                            preview := ListView {
-                                visible: !root.has-picture && root.file-fields.length == 0;
-                                horizontal-scrollbar-policy: always-off;
-                                for block in root.preview-blocks: Rectangle {
-                                    height: max(body.font-size, body.preferred-height);
-                                    body := Text {
-                                        width: parent.width;
-                                        height: self.preferred-height;
-                                        text: block;
-                                        color: Theme.text;
-                                        font-family: Theme.mono;
-                                        font-size: Theme.preview-size;
-                                        line-height-factor: Theme.preview-line-height;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                            }
-                            VerticalLayout {
-                                visible: root.file-fields.length > 0;
-                                spacing: 10px;
-                                if root.file-thumbnail.width > 0: Rectangle {
-                                    height: min(104px, preview-panel.height * 0.26);
-                                    background: Theme.image-background;
-                                    border-radius: Theme.icon-corner;
-                                    clip: true;
-                                    Image {
-                                        width: parent.width;
-                                        height: parent.height;
-                                        source: root.file-thumbnail;
-                                        image-fit: contain;
-                                        accessible-label: loc.get_string("preview-file-thumbnail");
-                                    }
-                                }
-                                file-details := ListView {
-                                    horizontal-scrollbar-policy: always-off;
-                                    for field in root.file-fields: Rectangle {
-                                        property <bool> has-icon: field.icon != FilePreviewIcon.none;
-                                        property <length> label-height: max(has-icon ? 18px : 0px, field-label.preferred-height);
-                                        height: label-height
-                                            + (field.value == "" ? 0px : field-value.preferred-height + 2px)
-                                            + 8px;
-                                        if field.icon != FilePreviewIcon.none: FileKindIcon {
-                                            x: 0px;
-                                            y: 0px;
-                                            kind: field.icon;
-                                        }
-                                        field-label := Text {
-                                            y: (parent.label-height - self.height) / 2;
-                                            x: parent.has-icon ? 26px : 0px;
-                                            width: parent.width - self.x;
-                                            height: self.preferred-height;
-                                            text: field.label;
-                                            color: parent.has-icon ? Theme.text : Theme.muted;
-                                            font-size: parent.has-icon ? Theme.label-size : Theme.caption-size;
-                                            font-weight: parent.has-icon ? 400 : 600;
-                                            wrap: word-wrap;
-                                        }
-                                        field-value := Text {
-                                            visible: field.value != "";
-                                            x: field-label.x;
-                                            width: field-label.width;
-                                            height: self.preferred-height;
-                                            y: parent.label-height + 2px;
-                                            text: field.value;
-                                            color: parent.has-icon ? Theme.muted : Theme.text;
-                                            wrap: word-wrap;
-                                        }
-                                    }
-                                }
-                            }
-                            image-stage := Rectangle {
-                                visible: root.has-picture;
-                                background: Theme.image-background;
-                                border-radius: Theme.icon-corner;
-                                clip: true;
-
-                                changed width => { root.position-image(root.image-x, root.image-y); }
-                                changed height => { root.position-image(root.image-x, root.image-y); }
-
-                                picture := Image {
-                                    // At 100%, source pixels map to physical output pixels.
-                                    width: root.preview-image.width * 1phx * root.visible-image-scale;
-                                    height: root.preview-image.height * 1phx * root.visible-image-scale;
-                                    private property <length> center-x: max(0px, (parent.width - self.width) / 2);
-                                    private property <length> center-y: max(0px, (parent.height - self.height) / 2);
-                                    x: self.center-x + root.image-x;
-                                    y: self.center-y + root.image-y;
-                                    source: root.preview-image;
-                                    image-fit: contain;
-                                    accessible-label: loc.get_string("preview-image-label");
-                                }
-
-                                TouchArea {
-                                    private property <length> last-x;
-                                    private property <length> last-y;
-                                    private property <bool> can-pan: picture.width > self.width || picture.height > self.height;
-                                    mouse-cursor: self.can-pan
-                                        ? (self.pressed ? MouseCursor.grabbing : MouseCursor.grab)
-                                        : MouseCursor.default;
-                                    pointer-event(event) => {
-                                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                                            self.last-x = self.mouse-x;
-                                            self.last-y = self.mouse-y;
-                                        }
-                                    }
-                                    moved => {
-                                        if (self.pressed && self.can-pan) {
-                                            root.position-image(root.image-x + self.mouse-x - self.last-x,
-                                                root.image-y + self.mouse-y - self.last-y);
-                                        }
-                                        self.last-x = self.mouse-x;
-                                        self.last-y = self.mouse-y;
-                                    }
-                                    scroll-event(event) => {
-                                        root.zoom-image(event.delta-y, self.mouse-x, self.mouse-y);
-                                        return accept;
-                                    }
-                                }
-                            }
-                            if root.preview-status != "": Text {
-                                text: root.preview-status;
-                                color: Theme.muted;
-                            }
-                        }
-                    }
+                    preview-blocks: root.preview-blocks;
+                    file-fields: root.file-fields;
+                    file-thumbnail: root.file-thumbnail;
+                    preview-status: root.preview-status;
+                    preview-image: root.preview-image;
                 }
             }
 
@@ -1200,10 +275,7 @@ export component ClipboardWindow inherits Window {
         y: (root.height - self.height) / 2;
         vertical: true;
         label: loc.get_string("window-width");
-        adjust(direction) => {
-            root.resize-window(round(root.width / 1px) + root.window-resize-step * direction, round(root.height / 1px));
-        }
-        other-key(event) => { return root.resize-handle-key(event); }
+        target: FocusTarget.width;
     }
 
     height-handle := ResizeHandle {
@@ -1212,10 +284,7 @@ export component ClipboardWindow inherits Window {
         x: (root.width - self.width) / 2;
         y: root.height - self.height;
         label: loc.get_string("window-height");
-        adjust(direction) => {
-            root.resize-window(round(root.width / 1px), round(root.height / 1px) + root.window-resize-step * direction);
-        }
-        other-key(event) => { return root.resize-handle-key(event); }
+        target: FocusTarget.height;
     }
 
     ThemedIcon {
@@ -1227,119 +296,14 @@ export component ClipboardWindow inherits Window {
         tint: Theme.border;
     }
 
-    Rectangle {
-        visible: root.confirming-deletion;
-        background: Theme.overlay;
-        border-radius: Theme.corner;
-
-        TouchArea {
-            scroll-event(event) => { return accept; }
-        }
-
-        Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: min(Theme.confirmation-width, parent.width - 2 * Theme.panel-padding);
-            height: confirmation.preferred-height;
-            border-radius: Theme.corner;
-            border-width: 1px;
-            border-color: Theme.border;
-            background: Theme.surface;
-
-            confirmation := VerticalLayout {
-                padding: Theme.panel-padding;
-                spacing: 12px;
-                Text {
-                    text: loc.get_string("history-delete-pinned");
-                    color: Theme.text;
-                    font-weight: 600;
-                }
-                Text {
-                    text: root.delete-summary;
-                    color: Theme.muted;
-                    overflow: elide;
-                }
-                HorizontalLayout {
-                    height: 34px;
-                    spacing: 8px;
-                    ActionButton {
-                        label: loc.get_string("window-cancel");
-                        clicked => { root.finish-deletion(false); }
-                    }
-                    ActionButton {
-                        label: loc.get_string("history-delete");
-                        active: true;
-                        clicked => { root.finish-deletion(true); }
-                    }
-                }
-            }
-        }
-
-        delete-keys := FocusScope {
-            enabled: root.confirming-deletion;
-            focus-on-click: false;
-            key-pressed(event) => {
-                if (!event.repeat) {
-                    if (event.text == Key.Escape) {
-                        root.finish-deletion(false);
-                    } else if (event.text == Key.Return) {
-                        root.finish-deletion(true);
-                    }
-                }
-                return accept;
-            }
-        }
+    delete-dialog := DeleteDialog {
+        finished(confirmed) => { root.finish-deletion(confirmed); }
     }
 
     keyboard := FocusScope {
         focus-on-click: false;
         key-pressed(event) => {
-            if (root.drag-source >= 0) {
-                if (event.text == Key.Escape) {
-                    root.cancel-reorder();
-                }
-                return accept;
-            }
-            if (root.handle-resize-focus(event) || root.handle-filter-key(event)) {
-                return accept;
-            }
-            if (root.navigation-direction(event) != 0) {
-                root.navigate(root.navigation-direction(event));
-                return accept;
-            }
-            if (root.is-search-shortcut(event)) {
-                search.focus();
-                return accept;
-            }
-            if (event.text == Key.Escape) {
-                if (!event.repeat) {
-                    root.dismiss();
-                }
-                return accept;
-            }
-            if (event.text == Key.Return) {
-                if (!event.repeat) {
-                    root.copy-selection(true);
-                }
-                return accept;
-            }
-            if (event.text == Key.Delete) {
-                if (!event.repeat) {
-                    root.delete-selection();
-                }
-                return accept;
-            }
-            if (root.is-copy-shortcut(event)) {
-                if (!event.repeat) {
-                    root.copy-selection(false);
-                }
-                return accept;
-            }
-            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
-                && root.type-into-search(event.text)) {
-                return accept;
-            }
-            return reject;
+            return Interaction.key-pressed(event, FocusTarget.history) ? accept : reject;
         }
     }
 }

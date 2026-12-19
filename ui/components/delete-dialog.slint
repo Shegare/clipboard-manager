@@ -1,0 +1,76 @@
+import { FocusTarget, Interaction } from "../shared/interaction.slint";
+import { Theme } from "../theme.slint";
+import { loc } from "../shared/localization.slint";
+import { ActionButton } from "controls.slint";
+
+export component DeleteDialog inherits Rectangle {
+    private property <string> summary;
+    callback finished(bool);
+
+    public function open(summary: string) {
+        root.summary = summary;
+        root.visible = true;
+        delete-keys.focus();
+    }
+
+    public function close() {
+        root.visible = false;
+        root.summary = "";
+    }
+
+    visible: false;
+    background: Theme.overlay;
+    border-radius: Theme.corner;
+
+    TouchArea {
+        scroll-event(event) => { return accept; }
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(Theme.confirmation-width, parent.width - 2 * Theme.panel-padding);
+        height: confirmation.preferred-height;
+        border-radius: Theme.corner;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.surface;
+
+        confirmation := VerticalLayout {
+            padding: Theme.panel-padding;
+            spacing: 12px;
+            Text {
+                text: loc.get_string("history-delete-pinned");
+                color: Theme.text;
+                font-weight: 600;
+            }
+            Text {
+                text: root.summary;
+                color: Theme.muted;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                height: 34px;
+                spacing: 8px;
+                ActionButton {
+                    label: loc.get_string("window-cancel");
+                    clicked => { root.finished(false); }
+                }
+                ActionButton {
+                    label: loc.get_string("history-delete");
+                    active: true;
+                    clicked => { root.finished(true); }
+                }
+            }
+        }
+    }
+
+    delete-keys := FocusScope {
+        enabled: root.visible;
+        focus-on-click: false;
+        key-pressed(event) => {
+            Interaction.key-pressed(event, FocusTarget.deletion);
+            return accept;
+        }
+    }
+}

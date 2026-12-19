@@ -19,6 +19,7 @@ impl Ui {
     ) -> Result<Self, PlatformError> {
         let window = ClipboardWindow::new()?;
         apply_config(&window, config);
+        super::interaction::connect(&window);
         slint::set_xdg_app_id(paste::APP_ID)?;
         let resize_window = window.as_weak();
         window.on_resize_window(move |width, height| {
@@ -142,12 +143,12 @@ pub(super) fn show(
         window.invoke_clear_filter();
         window.set_selected_index(-1);
         window.set_recent_selected(false);
-        preview.select(window, None);
         geometry::reset(window);
         window.invoke_refresh_dates();
         window.invoke_reset_view();
         paste_state.target.set(Target::capture(dev));
         window.show()?;
+        preview.select(window, history.borrow().recent());
         window.invoke_refresh_thumbnails();
         let _ = tray_visibility.send(true);
     }

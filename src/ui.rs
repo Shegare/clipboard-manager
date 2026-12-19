@@ -3,6 +3,7 @@ mod events;
 mod files;
 mod geometry;
 mod history;
+mod interaction;
 mod pictures;
 mod preview;
 mod window;

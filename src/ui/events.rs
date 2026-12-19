@@ -104,6 +104,7 @@ impl Ui {
         let event_visibility = self.tray_visibility.clone();
         let rows = self.rows.clone();
         let locale = self.locale;
+        let mut history_loaded = false;
         self.window.on_receive_events(move || {
             let Some(window) = weak_window.upgrade() else {
                 return;
@@ -127,7 +128,15 @@ impl Ui {
                             .borrow_mut()
                             .replace(snapshot.entries, snapshot.recent_id);
                         window.invoke_refresh_dates();
-                        show_selection(&window, &event_history.borrow(), &event_preview);
+                        let history = event_history.borrow();
+                        show_selection(&window, &history, &event_preview);
+                        if !history_loaded
+                            && window.window().is_visible()
+                            && history.selection().is_none()
+                        {
+                            event_preview.select(&window, history.recent());
+                        }
+                        history_loaded = true;
                         window.invoke_refresh_thumbnails();
                     }
                     Event::History(storage::Event::Changed(change)) => {
@@ -184,5 +193,75 @@ impl Ui {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::history::{Content, Entry};
+    use slint::Model;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, WindowAdapter};
+    use std::sync::mpsc;
+
+    #[test]
+    fn opening_previews_the_recent_entry_before_or_after_history_load() {
+        struct TestPlatform;
+        impl Platform for TestPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+
+        slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+        let config: Config = toml::from_str(include_str!("../../config.example.toml")).unwrap();
+        for open_first in [true, false] {
+            let (visibility, _updates) = mpsc::channel();
+            let ui = Ui::new(&config, visibility).unwrap();
+            ui.connect_date_refresh();
+            let (sender, receiver) = mpsc::channel();
+            let (preview, thumbnails) = ui.start_preview_workers(|_| {}).unwrap();
+            ui.connect_callbacks(receiver, None, None, &preview, thumbnails);
+
+            let open = || {
+                super::super::window::show(
+                    &ui.window,
+                    &ui.history,
+                    &ui.tray_visibility,
+                    &preview,
+                    &ui.paste_state,
+                    ui.dev,
+                )
+                .unwrap();
+            };
+            if open_first {
+                open();
+            }
+            let text = "The complete content of the recent clipboard entry";
+            assert!(
+                sender
+                    .send(Event::History(storage::Event::Loaded(storage::Snapshot {
+                        entries: vec![Entry {
+                            id: 1,
+                            content: Content::Text(text.into()),
+                            copied_at: 0,
+                            pinned: false,
+                        }],
+                        recent_id: Some(1),
+                    })))
+                    .is_ok()
+            );
+            ui.window.invoke_receive_events();
+            if !open_first {
+                open();
+            }
+
+            let blocks = ui.window.get_preview_blocks();
+            assert_eq!(blocks.row_count(), 1);
+            assert_eq!(blocks.row_data(0).unwrap().as_str(), text);
+            assert!(ui.history.borrow().selection().is_none());
+        }
     }
 }

@@ -1,0 +1,49 @@
+export enum FocusTarget { history, search, width, height, divider, deletion }
+export enum SearchEdit { copy, select-all, paste, cut }
+
+export struct HistoryDrag {
+    source: int,
+    dragging: bool,
+}
+
+export struct HistoryViewport {
+    width: length,
+    height: length,
+    content-y: length,
+    content-height: length,
+    item-height: length,
+    row-count: int,
+}
+
+export struct HistoryDrop {
+    gap: int,
+    autoscroll: bool,
+    scroll-y: length,
+}
+
+export struct ImageView {
+    scale: float,
+    x: length,
+    y: length,
+}
+
+export struct ImageViewport {
+    width: length,
+    height: length,
+    image-width: length,
+    image-height: length,
+    fit-scale: float,
+}
+
+export global Interaction {
+    callback key-pressed(KeyEvent, FocusTarget) -> bool;
+    callback begin-panel-resize(length);
+    callback drag-panel(length, length);
+    callback begin-history-drag(int);
+    callback move-history-drag(length, length);
+    callback end-history-drag(int);
+
+    pure callback history-drop(HistoryViewport, length, length) -> HistoryDrop;
+    pure callback pan-image(ImageView, ImageViewport, length, length) -> ImageView;
+    pure callback zoom-image(ImageView, ImageViewport, length, length, length) -> ImageView;
+}

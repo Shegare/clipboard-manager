@@ -1,0 +1,25 @@
+export struct HistoryItem {
+    summary: string,
+    copied-time: string,
+    pinned: bool,
+    image-key: string,
+    file-group: bool,
+}
+
+export struct HistoryThumbnail {
+    key: string,
+    source: image,
+}
+
+export enum FilePreviewIcon { none, image, pdf, video, audio, archive, folder, file }
+
+export struct FilePreviewField {
+    label: string,
+    value: string,
+    icon: FilePreviewIcon,
+}
+
+export struct ThumbnailStrip {
+    first: int,
+    items: [HistoryThumbnail],
+}

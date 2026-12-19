@@ -1,0 +1,119 @@
+import { FocusTarget, Interaction } from "../shared/interaction.slint";
+import { Theme } from "../theme.slint";
+
+export component Caption inherits Text {
+    color: Theme.muted;
+    font-size: Theme.caption-size;
+    font-weight: 600;
+}
+
+export component ThemedIcon inherits Image {
+    in property <color> tint;
+    colorize: tint;
+    visible: tint.alpha > 0;
+    image-fit: fill;
+}
+
+export component PinGlyph inherits Rectangle {
+    in property <bool> pinned;
+    in property <bool> hovered;
+    private property <color> glyph-color: pinned ? Theme.pin-active : hovered ? Theme.accent : Theme.muted;
+    width: Theme.pin-size;
+    height: Theme.pin-size;
+
+    ThemedIcon {
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("../../assets/icons/pin-needle.svg");
+        tint: root.pinned ? Theme.pin-needle : root.glyph-color;
+    }
+
+    ThemedIcon {
+        width: parent.width;
+        height: parent.height;
+        source: root.pinned ? @image-url("../../assets/icons/pin-filled.svg") : @image-url("../../assets/icons/pin-outline.svg");
+        tint: root.glyph-color;
+    }
+}
+
+export enum ActionIcon { none, pin, preview }
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <brush> label-color: Theme.text;
+    in property <bool> active;
+    in property <bool> quiet;
+    in property <ActionIcon> glyph;
+    callback clicked;
+
+    border-radius: Theme.row-corner;
+    border-width: quiet ? 0px : 1px;
+    border-color: active || pointer.has-hover ? Theme.accent : Theme.border;
+    background: pointer.has-hover || (active && !quiet)
+        ? Theme.selected : quiet ? transparent : Theme.surface;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 5px;
+        if root.glyph == ActionIcon.pin: PinGlyph {
+            pinned: root.active;
+            hovered: pointer.has-hover;
+            y: (parent.height - self.height) / 2;
+        }
+        if root.glyph == ActionIcon.preview: ThemedIcon {
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            source: root.active ? @image-url("../../assets/icons/preview-visible.svg") : @image-url("../../assets/icons/preview-hidden.svg");
+            tint: root.active || pointer.has-hover ? Theme.accent : Theme.muted;
+        }
+        if root.label != "": Text {
+            text: root.label;
+            color: root.active || pointer.has-hover ? Theme.accent : root.label-color;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    pointer := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ResizeHandle inherits Rectangle {
+    in property <string> label;
+    in property <bool> vertical;
+    in property <bool> active;
+    out property <bool> focused: keys.has-focus;
+    in property <FocusTarget> target;
+
+    public function focus-handle() {
+        keys.focus();
+    }
+
+    accessible-role: slider;
+    accessible-label: label;
+    border-radius: 5px;
+    background: keys.has-focus || active ? Theme.selected : transparent;
+
+    Rectangle {
+        width: root.vertical ? 3px : 28px;
+        height: root.vertical ? 28px : 3px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 2px;
+        background: keys.has-focus || root.active ? Theme.accent : Theme.border;
+    }
+
+    keys := FocusScope {
+        enabled: root.visible;
+        focus-on-click: false;
+        key-pressed(event) => {
+            return Interaction.key-pressed(event, root.target) ? accept : reject;
+        }
+    }
+}
