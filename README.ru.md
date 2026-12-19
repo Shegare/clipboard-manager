@@ -14,9 +14,23 @@
 
 На Arch Linux x86_64 скачайте и установите последний пакет из [GitHub Releases](https://github.com/Shegare/clipboard-manager/releases) с помощью GitHub CLI (`gh`).
 
-```sh
-gh release download --repo Shegare/clipboard-manager --pattern '*-x86_64.pkg.tar.zst' --output clipboard-manager.pkg.tar.zst &&
+**Bash**
+
+```bash
+gh release download --repo Shegare/clipboard-manager \
+  --pattern '*-x86_64.pkg.tar.zst' --output clipboard-manager.pkg.tar.zst &&
   doas pacman -U ./clipboard-manager.pkg.tar.zst
+```
+
+**Nushell**
+
+```nu
+do {
+  do --capture-errors {
+    ^gh release download --repo Shegare/clipboard-manager --pattern '*-x86_64.pkg.tar.zst' --output clipboard-manager.pkg.tar.zst
+  }
+  ^doas pacman -U ./clipboard-manager.pkg.tar.zst
+}
 ```
 
 Если вы пользуетесь `sudo`, замените `doas` на `sudo`.
