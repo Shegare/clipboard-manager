@@ -5,6 +5,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use calloop::timer::{TimeoutAction, Timer};
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::net::{UCred, sockopt};
 use serde::Deserialize;
@@ -14,7 +15,7 @@ use wayland_client::{Connection, QueueHandle};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use xkbcommon::xkb;
 
-use crate::config::{Dev, millis};
+use crate::config::Dev;
 
 use super::State;
 
@@ -34,7 +35,7 @@ enum NiriResponse {
 fn focused_window(
     expected_peer: Option<UCred>,
     timeout: Duration,
-    reply_limit_kib: u32,
+    reply_limit_bytes: u64,
 ) -> io::Result<(UCred, Option<Window>)> {
     let path = std::env::var_os("NIRI_SOCKET")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "NIRI_SOCKET is unset"))?;
@@ -47,7 +48,7 @@ fn focused_window(
     stream.set_write_timeout(Some(timeout))?;
     stream.write_all(b"\"FocusedWindow\"\n")?;
     let reply = BufReader::new(stream)
-        .take(u64::from(reply_limit_kib) * 1024)
+        .take(reply_limit_bytes)
         .lines()
         .next()
         .transpose()?
@@ -68,12 +69,8 @@ pub struct Target {
 
 impl Target {
     pub fn capture(dev: Dev) -> Option<Self> {
-        let (peer, window) = focused_window(
-            None,
-            millis(dev.niri_ipc_timeout_ms),
-            dev.niri_reply_limit_kib,
-        )
-        .ok()?;
+        let (peer, window) =
+            focused_window(None, dev.niri_ipc_timeout(), dev.niri_reply_limit_bytes()).ok()?;
         let window = window?;
         let app_id = window.app_id.as_deref().unwrap_or_default();
         (app_id != APP_ID).then(|| Self {
@@ -87,8 +84,8 @@ impl Target {
     pub fn confirm(self, copy_id: u64) -> Option<Attempt> {
         let (_, manager) = focused_window(
             Some(self.peer),
-            millis(self.dev.niri_ipc_timeout_ms),
-            self.dev.niri_reply_limit_kib,
+            self.dev.niri_ipc_timeout(),
+            self.dev.niri_reply_limit_bytes(),
         )
         .ok()?;
         let manager = manager.filter(|window| window.app_id.as_deref() == Some(APP_ID))?;
@@ -96,7 +93,7 @@ impl Target {
             target: self,
             manager_id: manager.id,
             copy_id,
-            deadline: Instant::now() + millis(self.dev.paste_focus_timeout_ms),
+            deadline: Instant::now() + self.dev.paste_focus_timeout(),
         })
     }
 }
@@ -156,8 +153,8 @@ impl Attempt {
         let dev = self.target.dev;
         let (_, window) = focused_window(
             Some(compositor),
-            remaining.min(millis(dev.niri_ipc_timeout_ms)),
-            dev.niri_reply_limit_kib,
+            remaining.min(dev.niri_ipc_timeout()),
+            dev.niri_reply_limit_bytes(),
         )?;
         Ok(self.classify_focus(window.map(|window| window.id), Instant::now()))
     }
@@ -267,6 +264,45 @@ impl Keyboard {
     }
 }
 
+impl State {
+    pub(super) fn schedule_paste(&self, attempt: Attempt) {
+        if self.keyboard.is_none() {
+            return;
+        }
+        let result = self
+            .handle
+            .insert_source(Timer::immediate(), move |_, (), state| {
+                if state.stopped
+                    || !matches!(&state.pending_paste, Some((id, _)) if *id == attempt.copy_id)
+                {
+                    return TimeoutAction::Drop;
+                }
+                let Some(keyboard) = &state.keyboard else {
+                    return TimeoutAction::Drop;
+                };
+                match keyboard.paste(&attempt, &state.queue_handle) {
+                    Ok(Focus::Restoring) => {
+                        return TimeoutAction::ToDuration(state.dev.paste_retry_delay());
+                    }
+                    Ok(Focus::Changed) => {
+                        eprintln!(
+                            "clipboard-manager: Skipped automatic paste because the focus changed."
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("clipboard-manager: Automatic paste was skipped: {error}")
+                    }
+                    Ok(Focus::Target) => {}
+                }
+                state.pending_paste = None;
+                TimeoutAction::Drop
+            });
+        if let Err(error) = result {
+            eprintln!("clipboard-manager: Failed to schedule automatic paste: {error}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,7 +330,7 @@ mod tests {
             },
             manager_id: 2,
             copy_id: 3,
-            deadline: now + millis(dev.paste_focus_timeout_ms),
+            deadline: now + dev.paste_focus_timeout(),
         };
         assert_eq!(attempt.classify_focus(Some(1), now), Focus::Target);
         assert_eq!(attempt.classify_focus(Some(2), now), Focus::Restoring);

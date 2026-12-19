@@ -55,6 +55,10 @@ impl<F: Fn(Command) + Send + 'static> Tray for ClipboardTray<F> {
         env!("CARGO_PKG_NAME").into()
     }
 
+    fn activate(&mut self, _x: i32, _y: i32) {
+        (self.dispatch)(Command::Show);
+    }
+
     fn title(&self) -> String {
         self.locale.get_string("app-title")
     }
@@ -68,10 +72,6 @@ impl<F: Fn(Command) + Send + 'static> Tray for ClipboardTray<F> {
             title: self.title(),
             ..Default::default()
         }
-    }
-
-    fn activate(&mut self, _x: i32, _y: i32) {
-        (self.dispatch)(Command::Show);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {

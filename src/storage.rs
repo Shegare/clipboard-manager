@@ -1,62 +1,37 @@
+mod capture;
+mod cleanup;
 mod images;
+mod schema;
+mod worker;
 
 use std::collections::HashSet;
-use std::env;
 use std::error::Error;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::{self, Cursor};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread::{self, JoinHandle};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
 
-use crate::clipboard::{Payload, files};
-use crate::config::{AgeFrom, Dev, History, millis};
+use crate::clipboard::files;
+use crate::config::{Dev, HistoryLimits};
 use crate::history::{Content, Entry, Reorder};
 
+use self::cleanup::prune;
 use self::images::Images;
 pub use self::images::{limited_reader, read_png};
+use self::schema::{history_state, text_history};
+pub use self::worker::{Recorder, Worker};
 
-#[cfg(test)]
-const LIMITS: Limits = Limits {
-    entries: 1000,
-    bytes: 1024 * 1024 * 1024,
-    age_ms: 0,
-    age_from: AgeFrom::Added,
-};
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!();
 const URI_PATH_ENCODE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/');
+
 type StorageResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
-
-diesel::table! {
-    text_history (id) {
-        id -> BigInt,
-        contents -> Binary,
-        added_at -> BigInt,
-        copied_at -> BigInt,
-        byte_size -> BigInt,
-        pinned -> Bool,
-        display_order -> BigInt,
-        image_bytes -> Nullable<BigInt>,
-        is_file_group -> Bool,
-    }
-}
-
-diesel::table! {
-    history_state (id) {
-        id -> Integer,
-        last_selected_id -> Nullable<BigInt>,
-        preview_visible -> Bool,
-    }
-}
 
 pub enum Event {
     Loaded(Snapshot),
@@ -81,228 +56,15 @@ pub struct Change {
     pub recent_id: Option<i64>,
 }
 
-enum Request {
-    Capture {
-        payload: Payload,
-        time: i64,
-        initial: bool,
-    },
-    Copied(i64, i64),
-    TogglePin(i64),
-    SetPreviewVisible(bool),
-    Reorder(Reorder),
-    Delete {
-        id: i64,
-        confirmed: bool,
-    },
-    Shutdown,
-}
-
-#[derive(Clone)]
-pub struct Recorder(Sender<Request>);
-
-impl Recorder {
-    pub fn capture(&self, payload: Payload, initial: bool) {
-        let _ = self.0.send(Request::Capture {
-            payload,
-            time: now(),
-            initial,
-        });
-    }
-
-    pub fn copied(&self, id: i64) {
-        let _ = self.0.send(Request::Copied(id, now()));
-    }
-
-    pub fn toggle_pin(&self, id: i64) {
-        let _ = self.0.send(Request::TogglePin(id));
-    }
-
-    pub fn set_preview_visible(&self, visible: bool) {
-        let _ = self.0.send(Request::SetPreviewVisible(visible));
-    }
-
-    pub fn reorder(&self, reorder: Reorder) {
-        let _ = self.0.send(Request::Reorder(reorder));
-    }
-
-    pub fn delete(&self, id: i64, confirmed: bool) {
-        let _ = self.0.send(Request::Delete { id, confirmed });
-    }
-}
-
-pub struct Worker {
-    recorder: Recorder,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Worker {
-    pub fn start(
-        history: History,
-        dev: Dev,
-        notify: impl Fn(Event) + Send + 'static,
-    ) -> io::Result<Self> {
-        let (sender, receiver) = mpsc::channel();
-        let thread = thread::Builder::new()
-            .name("clipboard-storage".into())
-            .spawn(move || {
-                if let Err(error) = run(receiver, history.into(), dev, &notify) {
-                    eprintln!("clipboard-manager: History storage failed: {error}");
-                    notify(Event::Unavailable);
-                }
-            })?;
-        Ok(Self {
-            recorder: Recorder(sender),
-            thread: Some(thread),
-        })
-    }
-
-    pub fn recorder(&self) -> Recorder {
-        self.recorder.clone()
-    }
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        let _ = self.recorder.0.send(Request::Shutdown);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn run(
-    requests: Receiver<Request>,
-    limits: Limits,
-    dev: Dev,
-    notify: &impl Fn(Event),
-) -> StorageResult<()> {
-    let mut store = Store::open(&history_path()?, limits, dev)?;
-    let mut version = store.data_version()?;
-    notify(Event::PreviewVisibilityLoaded(store.preview_visible()?));
-    notify(Event::Loaded(store.load()?));
-    let poll_interval = millis(dev.storage_poll_interval_ms);
-    let cleanup_interval = millis(dev.history_cleanup_interval_ms);
-    let mut next_cleanup = (limits.age_ms > 0).then(|| Instant::now() + cleanup_interval);
-    loop {
-        if next_cleanup.is_some_and(|deadline| Instant::now() >= deadline) {
-            next_cleanup = Some(Instant::now() + cleanup_interval);
-            match store.expire(now()) {
-                Ok(Some(change)) => notify(Event::Changed(change)),
-                Ok(None) => {}
-                Err(error) => {
-                    eprintln!("clipboard-manager: Failed to expire clipboard history: {error}")
-                }
-            }
-        }
-        let timeout = next_cleanup.map_or(poll_interval, |deadline| {
-            poll_interval.min(deadline.saturating_duration_since(Instant::now()))
-        });
-        let result = match requests.recv_timeout(timeout) {
-            Ok(Request::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            Ok(Request::Capture {
-                payload,
-                time,
-                initial,
-            }) => match payload {
-                Payload::Text(text) => store.record(text, time, initial),
-                Payload::Png(png) => store.record_image(&png, time, initial),
-                Payload::Files(paths) => store.record_files(paths, time, initial),
-            },
-            Ok(Request::Copied(id, time)) => store.touch(id, time),
-            Ok(Request::TogglePin(id)) => store.toggle_pin(id),
-            Ok(Request::SetPreviewVisible(visible)) => {
-                if let Err(error) = store.set_preview_visible(visible) {
-                    eprintln!("clipboard-manager: Failed to save preview visibility: {error}");
-                    notify(Event::PreviewVisibilitySaveFailed);
-                }
-                continue;
-            }
-            Ok(Request::Reorder(reorder)) => store.reorder(reorder),
-            Ok(Request::Delete { id, confirmed }) => store.delete(id, confirmed),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-        };
-        let change = match result {
-            Ok(change) => change,
-            Err(error) => {
-                eprintln!("clipboard-manager: Failed to save clipboard history: {error}");
-                notify(Event::Unavailable);
-                continue;
-            }
-        };
-
-        // A second Wayland session may write to the same database.
-        let current_version = store.data_version()?;
-        let reload = current_version != version;
-        // The UI needs the explicit deletion to move selection before replacing its snapshot.
-        if let Some(change) = change
-            && (!reload || change.deleted.is_some())
-        {
-            notify(Event::Changed(change));
-        }
-        if reload {
-            notify(Event::Loaded(store.load()?));
-            version = current_version;
-        }
-    }
-}
-
-fn now() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_millis() as i64,
-        Err(error) => -(error.duration().as_millis() as i64),
-    }
-}
-
-fn history_path() -> io::Result<PathBuf> {
-    let data_home = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute());
-    let data_home = data_home
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".local/share"))
-        })
-        .ok_or_else(|| io::Error::other("Set XDG_DATA_HOME or HOME to an absolute path"))?;
-    Ok(data_home.join("clipboard-manager/history.db"))
-}
-
-#[derive(Clone, Copy)]
-struct Limits {
-    entries: usize,
-    bytes: i64,
-    age_ms: i64,
-    age_from: AgeFrom,
-}
-
-impl From<History> for Limits {
-    fn from(history: History) -> Self {
-        Self {
-            entries: history.max_entries,
-            bytes: i64::from(history.max_mib) * 1024 * 1024,
-            age_ms: i64::from(history.max_age_days) * 24 * 60 * 60 * 1000,
-            age_from: history.age_from,
-        }
-    }
-}
-
-impl Limits {
-    fn allows_size(self, size: usize) -> bool {
-        self.bytes == 0 || size as i64 <= self.bytes
-    }
-}
-
 struct Store {
     db: SqliteConnection,
-    limits: Limits,
+    limits: HistoryLimits,
     images: Images,
     dev: Dev,
 }
 
 impl Store {
-    fn open(path: &Path, limits: Limits, dev: Dev) -> StorageResult<Self> {
+    fn open(path: &Path, limits: HistoryLimits, dev: Dev) -> StorageResult<Self> {
         use self::text_history::dsl::*;
         let directory = path
             .parent()
@@ -324,10 +86,7 @@ impl Store {
         // Pass a SQLite URI so POSIX paths with special characters or non-UTF-8 bytes work.
         let path = percent_encode(path.as_os_str().as_bytes(), URI_PATH_ENCODE);
         let mut db = SqliteConnection::establish(&format!("file:{path}?mode=rw"))?;
-        db.batch_execute(&format!(
-            "PRAGMA busy_timeout = {};",
-            dev.sqlite_busy_timeout_ms
-        ))?;
+        dev.apply_sqlite_busy_timeout(&mut db)?;
         db.batch_execute("PRAGMA auto_vacuum = FULL;")?;
         db.batch_execute("PRAGMA foreign_keys = ON;")?;
         db.immediate_transaction::<_, Box<dyn Error + Send + Sync>, _>(|db| {
@@ -428,119 +187,6 @@ impl Store {
         Ok(())
     }
 
-    fn record(
-        &mut self,
-        text: Arc<str>,
-        time: i64,
-        initial: bool,
-    ) -> StorageResult<Option<Change>> {
-        use self::text_history::dsl::*;
-        // A replay at startup is not a new copy. In particular, it can contain a deleted entry.
-        if initial || text.len() > self.dev.max_text_bytes() || !self.limits.allows_size(text.len())
-        {
-            return Ok(None);
-        }
-
-        let limits = self.limits;
-        self.update(|db, _| {
-            let latest = text_history
-                .select((
-                    id,
-                    image_bytes
-                        .is_null()
-                        .and(is_file_group.eq(false))
-                        .and(contents.eq(text.as_bytes())),
-                ))
-                .order(id.desc())
-                .first::<(i64, bool)>(db)
-                .optional()?;
-            if let Some((latest_id, true)) = latest {
-                return Ok(record_copy(db, latest_id, time)?);
-            }
-
-            let change = append(db, text.as_bytes(), None, false, time, limits)?;
-            change
-                .with_added(time, |_| Ok(Content::Text(text)))
-                .map(Some)
-        })
-    }
-
-    fn record_image(
-        &mut self,
-        png: &[u8],
-        time: i64,
-        initial: bool,
-    ) -> StorageResult<Option<Change>> {
-        use self::text_history::dsl::*;
-        if initial || png.len() > self.dev.max_png_bytes() || !self.limits.allows_size(png.len()) {
-            return Ok(None);
-        }
-        let decode_bytes = self.dev.max_decode_bytes();
-        let Ok(pixels) = images::pixels(Cursor::new(png), decode_bytes) else {
-            return Ok(None);
-        };
-        let checksum = crc32fast::hash(pixels.as_bytes()).to_le_bytes();
-        let limits = self.limits;
-        self.update(|db, images| {
-            let candidates = text_history
-                .filter(
-                    image_bytes
-                        .is_not_null()
-                        .and(contents.eq(checksum.as_slice())),
-                )
-                .select(id)
-                .load::<i64>(db)?;
-            if let Some(existing) = candidates
-                .into_iter()
-                .find(|&candidate| images.matches(candidate, &pixels, decode_bytes))
-            {
-                return Ok(record_copy(db, existing, time)?);
-            }
-            let change = append(db, &checksum, Some(png.len() as i64), false, time, limits)?;
-            change
-                .with_added(time, |entry_id| {
-                    images.save(entry_id, png)?;
-                    Ok(Content::Image(images.path(entry_id)))
-                })
-                .map(Some)
-        })
-    }
-
-    fn record_files(
-        &mut self,
-        paths: Arc<[PathBuf]>,
-        time: i64,
-        initial: bool,
-    ) -> StorageResult<Option<Change>> {
-        use self::text_history::dsl::*;
-        if initial {
-            return Ok(None);
-        }
-        let uris = files::encode(&paths, "\n");
-        if uris.len() > self.dev.max_text_bytes() || !self.limits.allows_size(uris.len()) {
-            return Ok(None);
-        }
-        let limits = self.limits;
-        self.update(|db, _| {
-            let existing = text_history
-                .filter(is_file_group.and(contents.eq(uris.as_bytes())))
-                .select(id)
-                .first::<i64>(db)
-                .optional()?;
-            if let Some(entry_id) = existing {
-                return Ok(record_copy(db, entry_id, time)?);
-            }
-            let change = append(db, uris.as_bytes(), None, true, time, limits)?;
-            change
-                .with_added(time, |_| Ok(Content::Files(paths)))
-                .map(Some)
-        })
-    }
-
-    fn touch(&mut self, entry_id: i64, time: i64) -> StorageResult<Option<Change>> {
-        self.update(|db, _| Ok(record_copy(db, entry_id, time)?))
-    }
-
     fn toggle_pin(&mut self, entry_id: i64) -> StorageResult<Option<Change>> {
         use self::text_history::dsl::*;
         let limits = self.limits;
@@ -595,25 +241,6 @@ impl Store {
         })
     }
 
-    fn expire(&mut self, time: i64) -> StorageResult<Option<Change>> {
-        let limits = self.limits;
-        self.update(|db, _| {
-            let pruned = prune_age(db, limits, time)?;
-            if pruned.is_empty() {
-                return Ok(None);
-            }
-            Ok(Some(Change {
-                added: None,
-                pruned,
-                deleted: None,
-                copied: None,
-                pinned: None,
-                reordered: None,
-                recent_id: recent_id(db)?,
-            }))
-        })
-    }
-
     fn reorder(&mut self, reorder: Reorder) -> StorageResult<Option<Change>> {
         use self::text_history::dsl::*;
         self.update(|db, _| {
@@ -660,58 +287,6 @@ impl Store {
     }
 }
 
-impl Change {
-    // In particular, save PNG data only when the inserted entry survives pruning.
-    fn with_added(
-        self,
-        time: i64,
-        make_content: impl FnOnce(i64) -> StorageResult<Content>,
-    ) -> StorageResult<Self> {
-        let added = match self.recent_id {
-            Some(id) => Some(Entry {
-                id,
-                content: make_content(id)?,
-                copied_at: time,
-                pinned: false,
-            }),
-            None => None,
-        };
-        Ok(Self { added, ..self })
-    }
-}
-
-fn append(
-    db: &mut SqliteConnection,
-    data: &[u8],
-    png_size: Option<i64>,
-    file_group: bool,
-    time: i64,
-    limits: Limits,
-) -> QueryResult<Change> {
-    use self::text_history::dsl::*;
-    let entry_id = diesel::insert_into(text_history)
-        .values((
-            contents.eq(data),
-            image_bytes.eq(png_size),
-            is_file_group.eq(file_group),
-            added_at.eq(time),
-            copied_at.eq(time),
-        ))
-        .returning(id)
-        .get_result(db)?;
-    set_recent(db, entry_id)?;
-    let removed = prune(db, limits, time)?;
-    Ok(Change {
-        added: None,
-        recent_id: (!removed.contains(&entry_id)).then_some(entry_id),
-        pruned: removed,
-        deleted: None,
-        copied: None,
-        pinned: None,
-        reordered: None,
-    })
-}
-
 fn recent_id(db: &mut SqliteConnection) -> QueryResult<Option<i64>> {
     history_state::table
         .find(1)
@@ -719,106 +294,65 @@ fn recent_id(db: &mut SqliteConnection) -> QueryResult<Option<i64>> {
         .first(db)
 }
 
-fn set_recent(db: &mut SqliteConnection, entry_id: i64) -> QueryResult<()> {
-    diesel::update(history_state::table.find(1))
-        .set(history_state::last_selected_id.eq(entry_id))
-        .execute(db)?;
-    Ok(())
-}
-
-fn record_copy(db: &mut SqliteConnection, entry_id: i64, time: i64) -> QueryResult<Option<Change>> {
-    use self::text_history::dsl::*;
-    let updated = diesel::update(text_history.find(entry_id))
-        .set(copied_at.eq(time))
-        .execute(db)?;
-    if updated == 0 {
-        return Ok(None);
+fn now() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis() as i64,
+        Err(error) => -(error.duration().as_millis() as i64),
     }
-    set_recent(db, entry_id)?;
-    Ok(Some(Change {
-        added: None,
-        pruned: Vec::new(),
-        deleted: None,
-        copied: Some((entry_id, time)),
-        pinned: None,
-        reordered: None,
-        recent_id: Some(entry_id),
-    }))
-}
-
-fn prune_age(db: &mut SqliteConnection, limits: Limits, time: i64) -> QueryResult<Vec<i64>> {
-    use self::text_history::dsl::*;
-    if limits.age_ms == 0 {
-        return Ok(Vec::new());
-    }
-    let cutoff = time.saturating_sub(limits.age_ms);
-    let unpinned = text_history.filter(pinned.eq(false));
-    match limits.age_from {
-        AgeFrom::Added => diesel::delete(unpinned.filter(added_at.le(cutoff)))
-            .returning(id)
-            .get_results(db),
-        AgeFrom::LastCopy => diesel::delete(unpinned.filter(copied_at.le(cutoff)))
-            .returning(id)
-            .get_results(db),
-    }
-}
-
-fn prune(db: &mut SqliteConnection, limits: Limits, time: i64) -> QueryResult<Vec<i64>> {
-    use self::text_history::dsl::*;
-    let mut removed = prune_age(db, limits, time)?;
-    if limits.entries == 0 && limits.bytes == 0 {
-        return Ok(removed);
-    }
-    let entries = text_history
-        .filter(pinned.eq(false))
-        .select((id, byte_size, image_bytes))
-        .order((added_at.asc(), id.asc()))
-        .load::<(i64, i64, Option<i64>)>(db)?;
-    let minimum_removals = if limits.entries == 0 {
-        0
-    } else {
-        entries.len().saturating_sub(limits.entries)
-    };
-    let total_bytes = entries
-        .iter()
-        .map(|(_, text, png)| png.unwrap_or(*text))
-        .sum::<i64>();
-    let excess: Vec<_> = entries
-        .into_iter()
-        .enumerate()
-        .scan(
-            total_bytes,
-            |remaining_bytes, (index, (entry_id, text, png))| {
-                if index >= minimum_removals
-                    && (limits.bytes == 0 || *remaining_bytes <= limits.bytes)
-                {
-                    return None;
-                }
-                *remaining_bytes -= png.unwrap_or(text);
-                Some(entry_id)
-            },
-        )
-        .collect();
-    for batch in excess.chunks(500) {
-        diesel::delete(text_history.filter(id.eq_any(batch))).execute(db)?;
-    }
-    removed.extend(excess);
-    Ok(removed)
 }
 
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::fs;
+    use std::io::Cursor;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
+    use diesel::connection::SimpleConnection;
     use diesel::migration::MigrationVersion;
-
-    use super::*;
-    use crate::history::History;
+    use diesel::prelude::*;
+    use diesel_migrations::MigrationHarness;
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
-    fn with_store<T>(path: &Path, limits: Limits, check: impl FnOnce(&mut Store) -> T) -> T {
+    use crate::clipboard::files;
+    use crate::config::{AgeFrom, Dev, HistoryLimits};
+    use crate::history::{Content, Entry, History};
+
+    use super::schema::text_history;
+    use super::{MIGRATIONS, Store, images, now, read_png};
+
+    const LIMITS: HistoryLimits = HistoryLimits {
+        entries: 1000,
+        bytes: 1024 * 1024 * 1024,
+        age_ms: 0,
+        age_from: AgeFrom::Added,
+    };
+
+    fn with_store<T>(path: &Path, limits: HistoryLimits, check: impl FnOnce(&mut Store) -> T) -> T {
         check(&mut Store::open(path, limits, Dev::default()).unwrap())
+    }
+
+    #[track_caller]
+    fn record_text(store: &mut Store, text: &str, time: i64) -> Entry {
+        store
+            .record(text.into(), time, false)
+            .expect("record text")
+            .expect("text changed the history")
+            .added
+            .expect("text was added")
+    }
+
+    #[track_caller]
+    fn record_png(store: &mut Store, png: &[u8], time: i64) -> Entry {
+        store
+            .record_image(png, time, false)
+            .expect("record PNG")
+            .expect("PNG changed the history")
+            .added
+            .expect("PNG was added")
     }
 
     fn png(samples: &[u8], color: ExtendedColorType) -> Vec<u8> {
@@ -834,7 +368,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut store = Store::open(
             &directory.path().join("history.db"),
-            Limits {
+            HistoryLimits {
                 entries: 0,
                 bytes: 0,
                 age_ms: 100,
@@ -844,18 +378,9 @@ mod tests {
         )
         .unwrap();
 
-        let mut record = |text| {
-            store
-                .record(Arc::from(text), 10, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap()
-                .id
-        };
-        let expired = record("expired");
-        let copied = record("copied again");
-        let pinned = record("pinned");
+        let expired = record_text(&mut store, "expired", 10).id;
+        let copied = record_text(&mut store, "copied again", 10).id;
+        let pinned = record_text(&mut store, "pinned", 10).id;
         store.toggle_pin(pinned).unwrap();
         store.touch(copied, 80).unwrap();
 
@@ -877,12 +402,7 @@ mod tests {
         let time = now();
         let old_image = with_store(&path, LIMITS, |store| {
             let image = png(&[255, 0, 0], ExtendedColorType::Rgb8);
-            let entry = store
-                .record_image(&image, time - 120_000, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let entry = record_png(store, &image, time - 120_000);
             store.record("recent".into(), time, false).unwrap();
             store.images.path(entry.id)
         });
@@ -890,7 +410,7 @@ mod tests {
 
         with_store(
             &path,
-            Limits {
+            HistoryLimits {
                 age_ms: 60_000,
                 ..LIMITS
             },
@@ -1028,7 +548,7 @@ mod tests {
             .set_len(large_size)
             .unwrap();
         let paths: Arc<[PathBuf]> = [original.clone()].into();
-        let limits = Limits {
+        let limits = HistoryLimits {
             entries: 1000,
             bytes: files::encode(&paths, "\n").len() as i64,
             ..LIMITS
@@ -1048,12 +568,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
         let first = with_store(&path, LIMITS, |store| {
-            let first = store
-                .record("старый текст".into(), 10, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let first = record_text(store, "старый текст", 10);
             revert_to(&mut store.db, "0005");
             first
         });
@@ -1062,19 +577,9 @@ mod tests {
         let (image_id, last_id, file) = with_store(&path, LIMITS, |store| {
             let rgba = png(&[10, 30, 50, 255], ExtendedColorType::Rgba8);
             assert!(store.record_image(&rgb, 20, true).unwrap().is_none());
-            let image = store
-                .record_image(&rgb, 20, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let image = record_png(store, &rgb, 20);
             store.toggle_pin(image.id).unwrap();
-            let last = store
-                .record("новый текст".into(), 30, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let last = record_text(store, "новый текст", 30);
             let copy = store.record_image(&rgba, 40, false).unwrap().unwrap();
             assert_eq!(copy.copied, Some((image.id, 40)));
             let Content::Image(file) = image.content else {
@@ -1117,12 +622,7 @@ mod tests {
         with_store(&directory.path().join("history.db"), LIMITS, |store| {
             let red = png(&[255, 0, 0], ExtendedColorType::Rgb8);
             let blue = png(&[0, 0, 255], ExtendedColorType::Rgb8);
-            let earlier = store
-                .record_image(&red, 10, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let earlier = record_png(store, &red, 10);
             let checksum = crc32fast::hash(
                 images::pixels(Cursor::new(&blue), Dev::default().max_decode_bytes())
                     .unwrap()
@@ -1132,12 +632,7 @@ mod tests {
                 .set(contents.eq(checksum.to_le_bytes().as_slice()))
                 .execute(&mut store.db)
                 .unwrap();
-            let later = store
-                .record_image(&blue, 20, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let later = record_png(store, &blue, 20);
             assert_ne!(earlier.id, later.id);
             assert_eq!(
                 store
@@ -1155,19 +650,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.db");
         let rgb = png(&[10, 30, 50], ExtendedColorType::Rgb8);
-        let limits = Limits {
+        let limits = HistoryLimits {
             entries: 2,
             bytes: rgb.len() as i64,
             ..LIMITS
         };
         with_store(&path, limits, |store| {
             assert!(store.record_image(b"invalid", 1, false).unwrap().is_none());
-            let image = store
-                .record_image(&rgb, 10, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let image = record_png(store, &rgb, 10);
             let file = store.images.path(image.id);
             assert!(file.is_file());
 
@@ -1187,12 +677,7 @@ mod tests {
             );
             assert!(!file.exists());
 
-            let copy = store
-                .record_image(&rgb, 30, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let copy = record_png(store, &rgb, 30);
             assert!(store.images.path(copy.id).is_file());
             store.delete(copy.id, false).unwrap();
             assert!(!store.images.path(copy.id).exists());
@@ -1260,12 +745,7 @@ mod tests {
                 .first::<(i64, i64)>(&mut store.db)
                 .unwrap();
             assert_eq!(dates, (10, 50));
-            let added = store
-                .record(text.into(), 70, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let added = record_text(store, text, 70);
             assert!(added.id > 4);
         });
         assert_eq!(
@@ -1276,29 +756,30 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_repeats_touch_only_the_latest_added_entry() {
+    fn text_capture_rejects_oversized_entries_and_deduplicates_consecutive_repeats() {
         use self::text_history::dsl::*;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
         let new_id = with_store(&path, LIMITS, |store| {
-            let first = store
-                .record("Тест".into(), 10, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            assert!(
+                store
+                    .record(
+                        "x".repeat(Dev::default().max_text_bytes() + 1).into(),
+                        1,
+                        false
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(store.load().unwrap().entries.is_empty());
+
+            let first = record_text(store, "Тест", 10);
             let copied = store.record("Тест".into(), 20, false).unwrap().unwrap();
             assert!(copied.added.is_none());
             assert_eq!(copied.recent_id, Some(first.id));
             store.record("Тест2".into(), 30, false).unwrap();
             store.touch(first.id, 35).unwrap();
-            let new_id = store
-                .record("Тест".into(), 40, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap()
-                .id;
+            let new_id = record_text(store, "Тест", 40).id;
             let copied = store.record("Тест".into(), 50, false).unwrap().unwrap();
             assert!(copied.added.is_none());
             assert_eq!(copied.copied, Some((new_id, 50)));
@@ -1386,13 +867,7 @@ mod tests {
             assert_eq!(copy.copied, Some((5, 60)));
             assert!(copy.added.is_none());
             assert_eq!(store.touch(2, 65).unwrap().unwrap().copied, Some((2, 65)));
-            store
-                .record("новая".into(), 70, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap()
-                .id
+            record_text(store, "новая", 70).id
         });
 
         let snapshot = Store::open(&path, LIMITS, Dev::default())
@@ -1421,18 +896,13 @@ mod tests {
     fn count_and_byte_limits_evict_by_added_date_and_keep_the_newest_ids() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
-        let limits = Limits {
+        let limits = HistoryLimits {
             entries: 3,
             bytes: 6,
             ..LIMITS
         };
         let newest_id = with_store(&path, limits, |store| {
-            let a = store
-                .record("a".into(), 10, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let a = record_text(store, "a", 10);
             store.touch(a.id, 40).unwrap();
             let [b, c, d, e, oversized, outdated] = [
                 ("b", 20),
@@ -1469,7 +939,7 @@ mod tests {
 
         let snapshot = Store::open(
             &path,
-            Limits {
+            HistoryLimits {
                 entries: 1,
                 bytes: 6,
                 ..LIMITS
@@ -1484,40 +954,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_text_over_the_per_entry_limit() {
-        let directory = tempfile::tempdir().unwrap();
-        with_store(&directory.path().join("data/history.db"), LIMITS, |store| {
-            assert!(
-                store
-                    .record(
-                        "x".repeat(Dev::default().max_text_bytes() + 1).into(),
-                        1,
-                        false
-                    )
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(store.load().unwrap().entries.is_empty());
-        });
-    }
-
-    #[test]
     fn pins_survive_restart_and_require_confirmation_to_delete() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
         let (a, b) = with_store(&path, LIMITS, |store| {
-            let a = store
-                .record("A".into(), 10, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
-            let b = store
-                .record("B".into(), 20, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let a = record_text(store, "A", 10);
+            let b = record_text(store, "B", 20);
             assert_eq!(
                 store.toggle_pin(a.id).unwrap().unwrap().pinned,
                 Some((a.id, true))
@@ -1562,18 +1004,13 @@ mod tests {
     fn pinned_entries_do_not_count_toward_either_limit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data/history.db");
-        let limits = Limits {
+        let limits = HistoryLimits {
             entries: 2,
             bytes: 7,
             ..LIMITS
         };
         let (a, e) = with_store(&path, limits, |store| {
-            let a = store
-                .record("123456".into(), 10, false)
-                .unwrap()
-                .unwrap()
-                .added
-                .unwrap();
+            let a = record_text(store, "123456", 10);
             store.toggle_pin(a.id).unwrap();
             let b = store.record("1".into(), 20, false).unwrap().unwrap();
             assert!(b.pruned.is_empty());

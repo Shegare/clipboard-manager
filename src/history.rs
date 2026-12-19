@@ -1,6 +1,10 @@
-use std::collections::HashSet;
+mod filter;
+mod reorder;
+
 use std::path::PathBuf;
 use std::sync::Arc;
+
+pub use self::reorder::Reorder;
 
 pub struct Entry {
     pub id: i64,
@@ -22,39 +26,6 @@ pub enum Selection {
     Row(usize),
 }
 
-pub struct Reorder {
-    ids: Vec<i64>,
-    toward_start: bool,
-}
-
-impl Reorder {
-    // Both storage and the in-memory model resolve the same IDs in their current order.
-    // If an affected entry disappeared or moved relative to the others, the move is stale.
-    pub fn slots<T>(&self, rows: impl IntoIterator<Item = (i64, T)>) -> Option<Vec<T>> {
-        let members: HashSet<_> = self.ids.iter().copied().collect();
-        let rows = rows.into_iter().filter(|(id, _)| members.contains(id));
-        let slots = self
-            .ids
-            .iter()
-            .zip(rows)
-            .map(|(&expected, (id, slot))| (id == expected).then_some(slot))
-            .collect::<Option<Vec<_>>>()?;
-        (slots.len() == self.ids.len()).then_some(slots)
-    }
-
-    pub fn rotate<T>(&self, slots: &mut [T]) {
-        if self.toward_start {
-            slots.rotate_left(1);
-        } else {
-            slots.rotate_right(1);
-        }
-    }
-
-    pub fn ids(&self) -> impl Iterator<Item = i64> + '_ {
-        self.ids.iter().copied()
-    }
-}
-
 #[derive(Default)]
 pub struct History {
     entries: Vec<Entry>,
@@ -71,32 +42,6 @@ impl History {
         self.entries = entries;
         self.recent_id = recent_id;
         self.update_visible(selection);
-    }
-
-    pub fn filter(&mut self, query: &str, pinned_only: bool) -> bool {
-        let query = query.trim().to_lowercase();
-        if self.query == query && self.pinned_only == pinned_only {
-            return false;
-        }
-        let selection = self.selection_id();
-        self.query = query;
-        self.pinned_only = pinned_only;
-        self.update_visible(selection);
-        true
-    }
-
-    pub fn has_query(&self) -> bool {
-        !self.query.is_empty()
-    }
-
-    fn update_visible(&mut self, selection: Option<(Selection, i64)>) {
-        self.visible = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| self.matches_filter(entry).then_some(index))
-            .collect();
-        self.restore_selection(selection);
     }
 
     pub fn prepend(&mut self, entry: Entry) -> Option<&Entry> {
@@ -193,70 +138,12 @@ impl History {
         }
     }
 
-    fn matches_filter(&self, entry: &Entry) -> bool {
-        (!self.pinned_only || entry.pinned)
-            && (self.query.is_empty()
-                || match &entry.content {
-                    Content::Text(text) => matches_query(text, &self.query),
-                    Content::Files(paths) => paths
-                        .iter()
-                        .any(|path| matches_query(&path.to_string_lossy(), &self.query)),
-                    Content::Image(_) => false,
-                })
-    }
-
     pub fn visible_entry(&self, index: usize) -> Option<&Entry> {
         self.visible.get(index).map(|&index| &self.entries[index])
     }
 
     pub fn visible_entries(&self) -> impl Iterator<Item = &Entry> {
         self.visible.iter().map(|&index| &self.entries[index])
-    }
-
-    pub fn plan_reorder(&self, source: usize, gap: usize) -> Option<Reorder> {
-        if source >= self.visible.len() || gap > self.visible.len() {
-            return None;
-        }
-        let destination = gap - usize::from(gap > source);
-        if source == destination {
-            return None;
-        }
-        let range = source.min(destination)..=source.max(destination);
-        let ids = self.visible[range]
-            .iter()
-            .map(|&index| self.entries[index].id)
-            .collect();
-        Some(Reorder {
-            ids,
-            toward_start: destination < source,
-        })
-    }
-
-    pub fn apply_reorder(&mut self, reorder: &Reorder) -> bool {
-        let Some(mut slots) = reorder.slots(
-            self.entries
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| (entry.id, index)),
-        ) else {
-            return false;
-        };
-        let selected = self.selection_id();
-        let shown: HashSet<_> = self.visible_entries().map(|entry| entry.id).collect();
-        if reorder.toward_start {
-            slots.reverse();
-        }
-        for pair in slots.windows(2) {
-            self.entries.swap(pair[0], pair[1]);
-        }
-        self.visible = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| shown.contains(&entry.id).then_some(index))
-            .collect();
-        self.restore_selection(selected);
-        true
     }
 
     fn index_of(&self, id: i64) -> Option<usize> {
@@ -317,10 +204,6 @@ impl History {
         };
         Some((selection, entry))
     }
-}
-
-fn matches_query(text: &str, query: &str) -> bool {
-    text.contains(query) || text.to_lowercase().contains(query)
 }
 
 #[cfg(test)]
@@ -391,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn navigation_handles_empty_history_and_list_boundaries() {
+    fn navigation_handles_boundaries_and_resetting_selection() {
         with_history(Vec::new(), None, |history| {
             history.move_selection(1);
             assert!(history.selection().is_none());
@@ -405,15 +288,9 @@ mod tests {
             history.move_selection(1);
             history.move_selection(1);
             assert_eq!(selection(history), Some((Selection::Row(1), 1)));
-        });
-    }
 
-    #[test]
-    fn reopening_clears_selection_and_keeps_history() {
-        with_history(vec![entry(2, "B"), entry(1, "A")], Some(1), |history| {
-            history.select(1);
+            history.set_recent(Some(1));
             history.clear_selection();
-
             assert!(history.selection().is_none());
             history.move_selection(1);
             assert_eq!(selection(history), Some((Selection::Row(0), 2)));
@@ -636,13 +513,9 @@ mod tests {
     }
 
     fn with_history(entries: Vec<Entry>, recent_id: Option<i64>, check: impl FnOnce(&mut History)) {
-        check(&mut history_with_entries(entries, recent_id));
-    }
-
-    fn history_with_entries(entries: Vec<Entry>, recent_id: Option<i64>) -> History {
         let mut history = History::default();
         history.replace(entries, recent_id);
-        history
+        check(&mut history);
     }
 
     fn visible_ids(history: &History) -> Vec<i64> {
